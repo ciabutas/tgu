@@ -1,0 +1,30 @@
+# Runtime secrets and generated state
+.env
+.env.*
+!.env.example
+SECRETS.txt
+*.sqlite
+*.sqlite-*
+*.log
+MadelineProto.log
+watch-state.json
+sessions/
+chunks/
+downloads/
+tmp/
+web-sessions/
+
+# Dependencies / build artifacts
+/vendor/
+/composer.phar
+
+# Local test artifacts
+*.part
+*.tmp
+*.swp
+
+# Editor / OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

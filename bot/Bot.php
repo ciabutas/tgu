@@ -1,0 +1,665 @@
+<?php declare(strict_types=1);
+
+namespace TgApp\Bot;
+
+use danog\MadelineProto\EventHandler\Attributes\Cron;
+use danog\MadelineProto\EventHandler\Attributes\Handler;
+use danog\MadelineProto\EventHandler\Media\AbstractVideo;
+use danog\MadelineProto\EventHandler\Media\Document;
+use danog\MadelineProto\EventHandler\Media\Gif;
+use danog\MadelineProto\EventHandler\Media\RoundVideo;
+use danog\MadelineProto\EventHandler\Media\Video;
+use danog\MadelineProto\EventHandler\Message;
+use danog\MadelineProto\EventHandler\Plugin\RestartPlugin;
+use danog\MadelineProto\EventHandler\SimpleFilter\Incoming;
+use danog\MadelineProto\SimpleEventHandler;
+use TgApp\Config;
+use TgApp\Database;
+use TgApp\MediaProbe;
+use TgApp\Queue;
+use TgApp\SourceResolver;
+use TgApp\Util;
+
+final class Bot extends SimpleEventHandler
+{
+    private Config $config;
+    private Queue $queue;
+    private SourceResolver $resolver;
+    private MediaProbe $probe;
+    /** @var array<int,bool> */
+    private array $running = [];
+    private int $lastRecover = 0;
+    private int $lastPrune = 0;
+    private int $lastWatch = 0;
+
+    /** @return list<class-string> */
+    public static function getPlugins(): array
+    {
+        return [RestartPlugin::class];
+    }
+
+    /** @return list<int|string> */
+    public function getReportPeers(): array
+    {
+        try {
+            return Config::instance()->adminIds;
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    public function onStart(): void
+    {
+        $this->init();
+        try {
+            $recovered = $this->queue->recoverStale(300);
+            if ($recovered > 0) {
+                $this->log("recovered {$recovered} stale job(s)");
+            }
+            $this->queue->setMeta('daemon_heartbeat', (string) time());
+            $this->queue->setMeta('daemon_pid', (string) getmypid());
+            $this->log('bot started');
+        } catch (\Throwable $e) {
+            $this->log('startup error: ' . $e->getMessage());
+        }
+    }
+
+    #[Handler]
+    public function handleMessage(Incoming&Message $message): void
+    {
+        $this->init();
+        $command = $message->command;
+        if (!$this->isAdmin($message->senderId)) {
+            if ($command === 'id') {
+                $message->reply("chat_id: {$message->chatId}\nsender_id: {$message->senderId}");
+            } else {
+                $message->reply(
+                    "⛔ Not authorized.\nYour user ID: {$message->senderId}\n"
+                    . 'Add it to ADMIN_IDS in the app .env file.'
+                );
+            }
+            return;
+        }
+
+        if ($command !== null && $command !== '') {
+            $this->handleCommand($message, strtolower(ltrim($command, '/')));
+            return;
+        }
+
+        if ($message->media !== null) {
+            $this->enqueueTelegramMedia($message);
+            return;
+        }
+
+        $message->reply(
+            "Send a video or document to queue it, or use /upload <url> | <caption>.\n"
+            . "Use /help for all commands."
+        );
+    }
+
+    private function handleCommand(Message $message, string $command): void
+    {
+        $args = $message->commandArgs ?? [];
+        switch ($command) {
+            case 'start':
+            case 'help':
+                $message->reply($this->helpText());
+                return;
+
+            case 'id':
+                $message->reply(
+                    "chat_id: {$message->chatId}\n"
+                    . "sender_id: {$message->senderId}\n"
+                    . 'message_id: ' . $message->id
+                );
+                return;
+
+            case 'target':
+                $this->commandTarget($message, $args);
+                return;
+
+            case 'upload':
+                $this->commandUpload($message, $args);
+                return;
+
+            case 'queue':
+            case 'jobs':
+                $this->commandQueue($message);
+                return;
+
+            case 'status':
+                $this->commandStatus($message, $args);
+                return;
+
+            case 'cancel':
+                $this->commandCancel($message, $args);
+                return;
+
+            case 'retry':
+                $this->commandRetry($message, $args);
+                return;
+
+            default:
+                $message->reply('Unknown command. Use /help.');
+        }
+    }
+
+    /** @param list<string> $args */
+    private function commandTarget(Message $message, array $args): void
+    {
+        $raw = trim(implode(' ', $args));
+        if ($raw === '') {
+            $current = $this->queue->getChatTarget($message->chatId) ?? $this->config->defaultTarget;
+            $message->reply('Default target: ' . ($current !== '' ? $current : '(not set)'));
+            return;
+        }
+        $target = $this->normalizeTarget($raw);
+        if ($target === '') {
+            $message->reply('Usage: /target @channel_or_chat_id');
+            return;
+        }
+        try {
+            $info = $this->getInfo($target);
+            if (!is_array($info)) {
+                throw new \RuntimeException('Target not found');
+            }
+        } catch (\Throwable $e) {
+            $message->reply("Could not resolve target: " . $e->getMessage());
+            return;
+        }
+        $this->queue->setChatTarget($message->chatId, $target);
+        $message->reply("✅ Default target for this chat set to: {$target}");
+    }
+
+    /** @param list<string> $args */
+    private function commandUpload(Message $message, array $args): void
+    {
+        $raw = trim(implode(' ', $args));
+        if ($raw === '') {
+            $message->reply("Usage:\n/upload <url> | <caption>\n/upload --document <url> | <caption>");
+            return;
+        }
+
+        $kind = 'auto';
+        if (preg_match('/^--(?:document|doc|file)\s+/i', $raw, $m)) {
+            $kind = 'document';
+            $raw = trim(substr($raw, strlen($m[0])));
+        }
+
+        $parts = explode('|', $raw, 2);
+        $url = trim($parts[0]);
+        $caption = trim($parts[1] ?? '');
+        if ($url === '' || !preg_match('#^https?://#i', $url)) {
+            $message->reply('That does not look like an http(s) URL.');
+            return;
+        }
+
+        $target = $this->queue->getChatTarget($message->chatId) ?? $this->config->defaultTarget;
+        if ($target === '') {
+            $message->reply('No target set. Use /target @channel first, or set DEFAULT_TARGET in .env.');
+            return;
+        }
+
+        $type = Util::isYoutubeUrl($url) ? 'youtube' : 'url';
+        if ($type === 'youtube' && !$this->config->allowYoutube) {
+            $message->reply('YouTube downloads are disabled.');
+            return;
+        }
+
+        $jobId = $this->queue->enqueue([
+            'source_type' => $type,
+            'source_ref' => $url,
+            'target_peer' => $target,
+            'caption' => $caption,
+            'kind' => $kind,
+            'requested_by' => (string) $message->senderId,
+            'available_at' => time() + 2,
+        ]);
+        $notice = $message->reply("⏳ Queued job #{$jobId} ({$type} → {$target}).");
+        $this->queue->update($jobId, [
+            'notice_chat_id' => (string) $notice->chatId,
+            'notice_message_id' => $notice->id,
+        ]);
+    }
+
+    private function enqueueTelegramMedia(Message $message): void
+    {
+        $media = $message->media;
+        if ($media === null) {
+            return;
+        }
+        if (!($media instanceof Video || $media instanceof Gif || $media instanceof RoundVideo || $media instanceof Document)) {
+            $message->reply('Unsupported media type. Send a video, GIF or document.');
+            return;
+        }
+
+        $kind = match (true) {
+            $media instanceof Video => 'video',
+            $media instanceof Gif => 'gif',
+            $media instanceof RoundVideo => 'video',
+            default => 'document',
+        };
+
+        $meta = [
+            'file_id' => $media->botApiFileId,
+            'file_unique_id' => $media->botApiFileUniqueId,
+            'name' => $media->fileName !== '' ? $media->fileName : 'media-' . $message->id,
+            'mime' => $media->mimeType,
+            'size' => $media->size,
+            'protected' => $media->protected,
+            'kind' => $kind,
+        ];
+        if ($media instanceof AbstractVideo) {
+            $meta['duration'] = $media->duration;
+            $meta['width'] = $media->width;
+            $meta['height'] = $media->height;
+        }
+
+        if ($media->size <= 0) {
+            $message->reply('Could not determine the file size.');
+            return;
+        }
+        if ($media->size > $this->config->maxFileBytes) {
+            $message->reply('File exceeds the configured maximum of ' . Util::formatBytes($this->config->maxFileBytes) . '.');
+            return;
+        }
+
+        $target = $this->queue->getChatTarget($message->chatId) ?? $this->config->defaultTarget;
+        if ($target === '') {
+            $message->reply('No target set. Use /target @channel first, or set DEFAULT_TARGET in .env.');
+            return;
+        }
+
+        $jobId = $this->queue->enqueue([
+            'source_type' => 'telegram',
+            'source_ref' => $media->botApiFileId,
+            'source_meta' => $meta,
+            'target_peer' => $target,
+            'caption' => $message->message,
+            'kind' => $kind,
+            'requested_by' => (string) $message->senderId,
+            'file_name' => $meta['name'],
+            'file_size' => $media->size,
+            'total_bytes' => $media->size,
+            'mime' => $media->mimeType,
+            'duration' => $meta['duration'] ?? null,
+            'width' => $meta['width'] ?? null,
+            'height' => $meta['height'] ?? null,
+            'available_at' => time() + 2,
+        ]);
+        $notice = $message->reply("⏳ Queued job #{$jobId} ({$kind} → {$target}).");
+        $this->queue->update($jobId, [
+            'notice_chat_id' => (string) $notice->chatId,
+            'notice_message_id' => $notice->id,
+        ]);
+    }
+
+    private function commandQueue(Message $message): void
+    {
+        $jobs = $this->queue->list(10);
+        if ($jobs === []) {
+            $message->reply('Queue is empty.');
+            return;
+        }
+        $lines = ['Recent jobs:'];
+        foreach ($jobs as $job) {
+            $name = (string) ($job['file_name'] ?? '');
+            $line = sprintf(
+                '#%d %s %s → %s',
+                (int) $job['id'],
+                (string) $job['status'],
+                $name !== '' ? $name : (string) $job['source_type'],
+                (string) ($job['target_peer'] !== '' ? $job['target_peer'] : $this->config->defaultTarget),
+            );
+            if ($job['status'] === 'uploading' || $job['status'] === 'downloading') {
+                $line .= sprintf(' (%.0f%%)', (float) $job['progress']);
+            }
+            $lines[] = $line;
+        }
+        $message->reply(mb_substr(implode("\n", $lines), 0, 3900));
+    }
+
+    /** @param list<string> $args */
+    private function commandStatus(Message $message, array $args): void
+    {
+        $id = isset($args[0]) ? (int) $args[0] : 0;
+        if ($id <= 0) {
+            $message->reply('Usage: /status <job_id>');
+            return;
+        }
+        $job = $this->queue->get($id);
+        if ($job === null) {
+            $message->reply("Job #{$id} not found.");
+            return;
+        }
+        $lines = [
+            "Job #{$id}: {$job['status']}",
+            'Target: ' . (string) ($job['target_peer'] !== '' ? $job['target_peer'] : $this->config->defaultTarget),
+            'File: ' . (string) ($job['file_name'] ?? '(unknown)'),
+            'Size: ' . ($job['file_size'] !== null ? Util::formatBytes((int) $job['file_size']) : '(unknown)'),
+            'Progress: ' . number_format((float) $job['progress'], 1) . '%',
+            'Attempts: ' . (int) $job['attempts'] . '/' . (int) $job['max_attempts'],
+        ];
+        if (!empty($job['file_id'])) {
+            $lines[] = 'file_id: ' . $job['file_id'];
+        }
+        if (!empty($job['error'])) {
+            $lines[] = 'Error: ' . mb_substr((string) $job['error'], 0, 1000);
+        }
+        $message->reply(implode("\n", $lines));
+    }
+
+    /** @param list<string> $args */
+    private function commandCancel(Message $message, array $args): void
+    {
+        $id = isset($args[0]) ? (int) $args[0] : 0;
+        if ($id <= 0) {
+            $message->reply('Usage: /cancel <job_id>');
+            return;
+        }
+        $message->reply($this->queue->cancel($id) ? "Job #{$id} canceled." : "Job #{$id} is not cancelable.");
+    }
+
+    /** @param list<string> $args */
+    private function commandRetry(Message $message, array $args): void
+    {
+        $id = isset($args[0]) ? (int) $args[0] : 0;
+        if ($id <= 0) {
+            $message->reply('Usage: /retry <job_id>');
+            return;
+        }
+        $message->reply($this->queue->retry($id) ? "Job #{$id} queued again." : "Job #{$id} cannot be retried.");
+    }
+
+    #[Cron(period: 2.0)]
+    public function queueTick(): void
+    {
+        $this->init();
+        try {
+            $now = time();
+            $this->queue->setMeta('daemon_heartbeat', (string) $now);
+            if ($now - $this->lastRecover >= 60) {
+                $this->lastRecover = $now;
+                $this->queue->recoverStale(300);
+                $this->cleanupStaleUploads();
+            }
+            if ($now - $this->lastPrune >= 3600) {
+                $this->lastPrune = $now;
+                $this->queue->prune($this->config->jobRetentionDays);
+                $this->queue->pruneLoginAttempts();
+            }
+            if ($this->config->watchDirs !== [] && $now - $this->lastWatch >= $this->config->watchIntervalSeconds) {
+                $this->lastWatch = $now;
+                $this->scanWatchedFolders();
+            }
+
+            while (count($this->running) < $this->config->maxConcurrentJobs) {
+                $job = $this->queue->claim();
+                if ($job === null) {
+                    break;
+                }
+                $id = (int) $job['id'];
+                $this->running[$id] = true;
+                $service = new UploadService($this, $this->config, $this->queue, $this->resolver, $this->probe);
+                \Amp\async(function () use ($service, $job, $id): void {
+                    try {
+                        $service->process($job);
+                    } catch (\Throwable $e) {
+                        $this->log("job #{$id} uncaught: " . $e->getMessage());
+                        $this->queue->fail($id, 'Uncaught worker error: ' . $e->getMessage(), false);
+                    } finally {
+                        unset($this->running[$id]);
+                    }
+                });
+            }
+        } catch (\Throwable $e) {
+            $this->log('queue tick error: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Queue new files that appear in WATCH_DIRS.
+     *
+     * The state file prevents re-queueing the same path/size/mtime after a
+     * daemon restart. Files are only considered once their mtime is older than
+     * WATCH_STABLE_SECONDS, which avoids picking up partially copied files.
+     */
+    private function scanWatchedFolders(): void
+    {
+        $target = trim($this->config->watchTarget) ?: $this->config->defaultTarget;
+        if ($target === '') {
+            $this->log('watch: WATCH_TARGET and DEFAULT_TARGET are empty; skipping scan');
+            return;
+        }
+
+        $stateFile = $this->config->runtimeDir . '/watch-state.json';
+        $state = [];
+        if (is_file($stateFile)) {
+            try {
+                $handle = \Amp\File\openFile($stateFile, 'r');
+                $contents = '';
+                while (!$handle->eof()) {
+                    $chunk = $handle->read();
+                    if ($chunk === null || $chunk === '') {
+                        break;
+                    }
+                    $contents .= $chunk;
+                }
+                $handle->close();
+                $decoded = json_decode($contents, true);
+                if (is_array($decoded)) {
+                    $state = $decoded;
+                }
+            } catch (\Throwable $e) {
+                $this->log('watch: could not read state file: ' . $e->getMessage());
+            }
+        }
+
+        $changed = false;
+        $seen = [];
+        $now = time();
+
+        foreach ($this->config->watchDirs as $dir) {
+            if (!is_dir($dir) || !$this->config->isAllowedLocalPath($dir)) {
+                $this->log("watch: skipping unavailable or disallowed directory {$dir}");
+                continue;
+            }
+
+            try {
+                $iterator = $this->config->watchRecursive
+                    ? new \RecursiveIteratorIterator(
+                        new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS)
+                    )
+                    : new \IteratorIterator(new \DirectoryIterator($dir));
+                foreach ($iterator as $file) {
+                    if (!$file instanceof \SplFileInfo || !$file->isFile() || $file->isLink()) {
+                        continue;
+                    }
+                    $real = realpath($file->getPathname());
+                    if ($real === false) {
+                        continue;
+                    }
+
+                    $ext = strtolower(pathinfo($real, PATHINFO_EXTENSION));
+                    if (!in_array('*', $this->config->watchExtensions, true)
+                        && !in_array($ext, $this->config->watchExtensions, true)) {
+                        continue;
+                    }
+
+                    $size = @filesize($real);
+                    $mtime = @filemtime($real);
+                    if ($size === false || $mtime === false || $size <= 0) {
+                        continue;
+                    }
+                    if ($size > $this->config->maxFileBytes) {
+                        $this->log("watch: skipping oversized file {$real} (" . Util::formatBytes($size) . ')');
+                        continue;
+                    }
+                    if ($now - $mtime < $this->config->watchStableSeconds) {
+                        continue;
+                    }
+
+                    $key = $real;
+                    $previous = $state[$key] ?? null;
+                    if (is_array($previous)
+                        && (int) ($previous['size'] ?? -1) === $size
+                        && (int) ($previous['mtime'] ?? -1) === $mtime) {
+                        $seen[$key] = $previous;
+                        continue;
+                    }
+
+                    try {
+                        $jobId = $this->queue->enqueue([
+                            'source_type' => 'local',
+                            'source_ref' => $real,
+                            'target_peer' => $target,
+                            'caption' => '',
+                            'kind' => 'auto',
+                            'requested_by' => 'watch',
+                            'file_name' => basename($real),
+                            'file_size' => $size,
+                            'total_bytes' => $size,
+                            'mime' => Util::mimeForName($real),
+                            'available_at' => $now + 2,
+                        ]);
+                        $state[$key] = [
+                            'size' => $size,
+                            'mtime' => $mtime,
+                            'job_id' => $jobId,
+                            'seen_at' => $now,
+                        ];
+                        $seen[$key] = $state[$key];
+                        $changed = true;
+                        $this->log("watch: queued job #{$jobId} for {$real}");
+                    } catch (\Throwable $e) {
+                        $this->log("watch: could not queue {$real}: " . $e->getMessage());
+                    }
+                }
+            } catch (\Throwable $e) {
+                $this->log("watch: scan failed for {$dir}: " . $e->getMessage());
+            }
+        }
+
+        foreach ($state as $path => $entry) {
+            if (!isset($seen[$path]) && !is_file($path)) {
+                unset($state[$path]);
+                $changed = true;
+            }
+        }
+
+        if ($changed) {
+            $json = json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+            if ($json === false) {
+                $this->log('watch: could not encode state file');
+                return;
+            }
+            $tmp = $stateFile . '.tmp';
+            try {
+                $handle = \Amp\File\openFile($tmp, 'w');
+                $handle->write($json . "\n");
+                $handle->close();
+                \Amp\File\changePermissions($tmp, 0600);
+                \Amp\File\move($tmp, $stateFile);
+                \Amp\File\changePermissions($stateFile, 0600);
+            } catch (\Throwable $e) {
+                try {
+                    \Amp\File\deleteFile($tmp);
+                } catch (\Throwable) {
+                    // Best effort cleanup only.
+                }
+                $this->log('watch: could not write state file: ' . $e->getMessage());
+                return;
+            }
+        }
+    }
+
+    private function init(): void
+    {
+        if (isset($this->config)) {
+            return;
+        }
+        $this->config = Config::instance();
+        $db = new Database($this->config->dbPath);
+        $this->queue = new Queue($db);
+        $this->probe = new MediaProbe($this->config);
+        $this->resolver = new SourceResolver($this->config, $this->probe);
+    }
+
+    private function isAdmin(int $senderId): bool
+    {
+        return $this->config->adminIds !== [] && in_array($senderId, $this->config->adminIds, true);
+    }
+
+    private function normalizeTarget(string $raw): string
+    {
+        $raw = trim($raw, " \t\n\r\0\x0B<>");
+        if (preg_match('#^https?://(?:www\.)?t\.me/c/(\d+)(?:/\d+)?#i', $raw, $m)) {
+            return '-100' . $m[1];
+        }
+        if (preg_match('#^(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{4,})#i', $raw, $m)) {
+            return '@' . $m[1];
+        }
+        if (preg_match('#^(?:https?://)?(?:www\.)?t\.me/\+#i', $raw)) {
+            return '';
+        }
+        if (preg_match('/^-?\d+$/', $raw)) {
+            return $raw;
+        }
+        if (preg_match('/^@?[A-Za-z][A-Za-z0-9_]{3,}$/', $raw)) {
+            return '@' . ltrim($raw, '@');
+        }
+        return '';
+    }
+
+    private function helpText(): string
+    {
+        return <<<TXT
+        Telegram large-file uploader (MTProto, up to 2 GB)
+
+        Send or forward a video/GIF/document to upload it to the current target.
+        Caption of the media message becomes the Telegram caption.
+
+        Commands:
+        /target <@channel|chat_id>   Set default target for this chat
+        /upload <url> | <caption>    Queue a direct URL or YouTube link
+        /upload --document <url> | <caption>
+        /queue                       Show recent jobs
+        /status <id>                 Show job details
+        /cancel <id>                 Cancel a queued/running job
+        /retry <id>                  Retry a failed/canceled job
+        /id                          Show chat/user IDs
+        /help                        This help
+
+        Notes:
+        • The bot must be a member/admin of the target channel.
+        • MTProto bot uploads are capped at 2 GB.
+        • Incompatible codecs are sent as a document unless AUTO_REMUX/AUTO_TRANSCODE is enabled.
+        TXT;
+    }
+
+    private function cleanupStaleUploads(): void
+    {
+        foreach ($this->queue->staleUploads($this->config->uploadRetentionHours) as $upload) {
+            $id = (string) $upload['id'];
+            $dir = $this->config->chunkDir . '/' . $id;
+            foreach (glob($dir . '/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir);
+            $this->queue->deleteUpload($id);
+        }
+    }
+
+    private function log(string $message): void
+    {
+        $line = '[' . date('c') . '] ' . $message . "\n";
+        try {
+            $file = \Amp\File\openFile($this->config->logDir . '/bot.log', 'a');
+            $file->write($line);
+            $file->close();
+            @chmod($this->config->logDir . '/bot.log', 0600);
+        } catch (\Throwable) {
+            // Logging must never interrupt bot handling.
+        }
+    }
+}

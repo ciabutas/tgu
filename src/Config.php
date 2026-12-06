@@ -1,0 +1,297 @@
+<?php declare(strict_types=1);
+
+namespace TgApp;
+
+use Dotenv\Dotenv;
+
+/**
+ * Runtime configuration, loaded from /home/c4-yt/.tgapp/.env (or TGAPP_RUNTIME).
+ *
+ * The .env file lives outside the document root and is chmod 0600.
+ */
+final class Config
+{
+    private static ?self $instance = null;
+
+    /**
+     * @param list<int> $adminIds
+     * @param list<string> $watchDirs
+     * @param list<string> $watchExtensions
+     */
+    private function __construct(
+        public readonly string $runtimeDir,
+        public readonly int $apiId,
+        public readonly string $apiHash,
+        public readonly string $botToken,
+        public readonly string $sessionPath,
+        public readonly string $dbPath,
+        public readonly string $logDir,
+        public readonly string $tmpDir,
+        public readonly string $chunkDir,
+        public readonly string $downloadDir,
+        public readonly string $webSessionDir,
+        public readonly string $defaultTarget,
+        public readonly array $adminIds,
+        public readonly string $webPasswordHash,
+        public readonly string $apiToken,
+        public readonly int $maxFileBytes,
+        public readonly int $chunkSize,
+        public readonly int $uploadParallelChunks,
+        public readonly int $downloadParallelChunks,
+        public readonly int $maxConcurrentJobs,
+        public readonly int $maxQueue,
+        public readonly array $watchDirs,
+        public readonly string $watchTarget,
+        public readonly int $watchIntervalSeconds,
+        public readonly int $watchStableSeconds,
+        public readonly bool $watchRecursive,
+        public readonly array $watchExtensions,
+        public readonly bool $autoRemux,
+        public readonly bool $autoTranscode,
+        public readonly bool $splitLarge,
+        public readonly bool $keepSources,
+        public readonly bool $allowYoutube,
+        public readonly bool $allowPrivateUrls,
+        public readonly string $ytdlpBin,
+        public readonly string $ytdlpCookies,
+        public readonly string $ffmpegBin,
+        public readonly string $ffprobeBin,
+        public readonly int $jobRetentionDays,
+        public readonly int $uploadRetentionHours,
+        public readonly string $appUrl,
+        public readonly string $basePath,
+        public readonly bool $debug,
+    ) {
+    }
+
+    public static function load(?string $runtimeDir = null): self
+    {
+        $runtimeDir ??= self::stringEnv('TGAPP_RUNTIME', '/home/c4-yt/.tgapp');
+        $runtimeDir = self::normalizePath($runtimeDir);
+
+        self::ensureDir($runtimeDir);
+
+        $envFile = $runtimeDir . '/.env';
+        if (is_file($envFile)) {
+            Dotenv::createImmutable($runtimeDir, '.env')->safeLoad();
+        }
+
+        $sessionDir = self::stringEnv('SESSION_DIR', $runtimeDir . '/sessions');
+        $logDir = self::stringEnv('LOG_DIR', $runtimeDir . '/logs');
+        $tmpDir = self::stringEnv('TMP_DIR', $runtimeDir . '/tmp');
+        $chunkDir = self::stringEnv('CHUNK_DIR', $runtimeDir . '/chunks');
+        $downloadDir = self::stringEnv('DOWNLOAD_DIR', $runtimeDir . '/downloads');
+        $webSessionDir = self::stringEnv('WEB_SESSION_DIR', $runtimeDir . '/web-sessions');
+
+        foreach ([$sessionDir, $logDir, $tmpDir, $chunkDir, $downloadDir, $webSessionDir] as $dir) {
+            self::ensureDir($dir);
+        }
+
+        $appUrl = rtrim(self::stringEnv('APP_URL', 'https://yt.c4.lt/tg'), '/');
+        $basePath = (string) (parse_url($appUrl, PHP_URL_PATH) ?: '/tg');
+        if ($basePath === '' || $basePath[0] !== '/') {
+            $basePath = '/' . $basePath;
+        }
+        $basePath = rtrim($basePath, '/');
+        if ($basePath === '') {
+            $basePath = '/';
+        }
+
+        $maxFileBytes = self::intEnv('MAX_FILE_BYTES', 2 * 1024 * 1024 * 1024);
+        $chunkSize = self::intEnv('WEB_CHUNK_SIZE', 1024 * 1024);
+        $chunkSize = max(64 * 1024, min($chunkSize, 16 * 1024 * 1024));
+
+        $adminIds = [];
+        foreach (preg_split('/[\s,]+/', self::stringEnv('ADMIN_IDS', '')) ?: [] as $id) {
+            if ($id !== '' && preg_match('/^-?\d+$/', $id)) {
+                $adminIds[] = (int) $id;
+            }
+        }
+
+        $roots = [];
+        foreach (preg_split('/[\s,]+/', self::stringEnv('ALLOWED_LOCAL_ROOTS', '/home/c4-yt')) ?: [] as $root) {
+            if ($root !== '') {
+                $roots[] = rtrim(self::normalizePath($root), '/');
+            }
+        }
+        if ($roots === []) {
+            $roots = ['/home/c4-yt'];
+        }
+
+        $watchDirs = [];
+        foreach (preg_split('/[\s,]+/', self::stringEnv('WATCH_DIRS', '')) ?: [] as $dir) {
+            if ($dir !== '') {
+                $watchDirs[] = rtrim(self::normalizePath($dir), '/');
+            }
+        }
+        $watchDirs = array_values(array_unique($watchDirs));
+
+        $defaultWatchExtensions = 'mp4,mkv,webm,mov,avi,m4v,ts,mpg,mpeg,gif,mp3,m4a,flac,ogg,opus,wav,jpg,jpeg,png,pdf,zip';
+        $watchExtensions = [];
+        foreach (preg_split('/[\s,]+/', strtolower(self::stringEnv('WATCH_EXTENSIONS', $defaultWatchExtensions))) ?: [] as $ext) {
+            $ext = ltrim(trim($ext), '.');
+            if ($ext !== '') {
+                $watchExtensions[] = $ext;
+            }
+        }
+        $watchExtensions = array_values(array_unique($watchExtensions));
+        if ($watchExtensions === []) {
+            $watchExtensions = ['*'];
+        }
+
+        return new self(
+            runtimeDir: $runtimeDir,
+            apiId: self::intEnv('API_ID', 0),
+            apiHash: self::stringEnv('API_HASH', ''),
+            botToken: self::stringEnv('BOT_TOKEN', ''),
+            sessionPath: self::stringEnv('SESSION_PATH', $sessionDir . '/bot.madeline'),
+            dbPath: self::stringEnv('DB_PATH', $runtimeDir . '/db/queue.sqlite'),
+            logDir: $logDir,
+            tmpDir: $tmpDir,
+            chunkDir: $chunkDir,
+            downloadDir: $downloadDir,
+            webSessionDir: $webSessionDir,
+            defaultTarget: self::stringEnv('DEFAULT_TARGET', ''),
+            adminIds: $adminIds,
+            webPasswordHash: self::stringEnv('WEB_PASSWORD_HASH', ''),
+            apiToken: self::stringEnv('API_TOKEN', ''),
+            maxFileBytes: $maxFileBytes,
+            chunkSize: $chunkSize,
+            uploadParallelChunks: max(1, min(self::intEnv('UPLOAD_PARALLEL_CHUNKS', 8), 32)),
+            downloadParallelChunks: max(1, min(self::intEnv('DOWNLOAD_PARALLEL_CHUNKS', 4), 16)),
+            maxConcurrentJobs: max(1, min(self::intEnv('MAX_CONCURRENT_JOBS', 1), 4)),
+            maxQueue: max(1, self::intEnv('MAX_QUEUE', 500)),
+            watchDirs: $watchDirs,
+            watchTarget: self::stringEnv('WATCH_TARGET', ''),
+            watchIntervalSeconds: max(10, self::intEnv('WATCH_INTERVAL_SECONDS', 60)),
+            watchStableSeconds: max(0, self::intEnv('WATCH_STABLE_SECONDS', 30)),
+            watchRecursive: self::boolEnv('WATCH_RECURSIVE', false),
+            watchExtensions: $watchExtensions,
+            autoRemux: self::boolEnv('AUTO_REMUX', true),
+            autoTranscode: self::boolEnv('AUTO_TRANSCODE', false),
+            splitLarge: self::boolEnv('SPLIT_LARGE', false),
+            keepSources: self::boolEnv('KEEP_SOURCES', false),
+            allowYoutube: self::boolEnv('ALLOW_YOUTUBE', true),
+            allowPrivateUrls: self::boolEnv('ALLOW_PRIVATE_URLS', false),
+            ytdlpBin: self::stringEnv('YTDLP_BIN', '/usr/bin/yt-dlp'),
+            ytdlpCookies: self::stringEnv('YTDLP_COOKIES', ''),
+            ffmpegBin: self::stringEnv('FFMPEG_BIN', '/usr/bin/ffmpeg'),
+            ffprobeBin: self::stringEnv('FFPROBE_BIN', '/usr/bin/ffprobe'),
+            jobRetentionDays: max(1, self::intEnv('JOB_RETENTION_DAYS', 30)),
+            uploadRetentionHours: max(1, self::intEnv('UPLOAD_RETENTION_HOURS', 24)),
+            appUrl: $appUrl,
+            basePath: $basePath,
+            debug: self::boolEnv('DEBUG', false),
+        );
+    }
+
+    public static function instance(): self
+    {
+        return self::$instance ??= self::load();
+    }
+
+    public function requireTelegram(): void
+    {
+        $missing = [];
+        if ($this->apiId <= 0) {
+            $missing[] = 'API_ID';
+        }
+        if ($this->apiHash === '') {
+            $missing[] = 'API_HASH';
+        }
+        if ($this->botToken === '') {
+            $missing[] = 'BOT_TOKEN';
+        }
+        if ($missing !== []) {
+            throw new \RuntimeException(
+                'Missing Telegram credentials in ' . $this->runtimeDir . '/.env: ' . implode(', ', $missing)
+            );
+        }
+    }
+
+    public function appPath(): string
+    {
+        return dirname(__DIR__);
+    }
+
+    public function isAdmin(int|string $userId): bool
+    {
+        return in_array((int) $userId, $this->adminIds, true);
+    }
+
+    public function isAllowedLocalPath(string $path): bool
+    {
+        $real = realpath($path);
+        if ($real === false) {
+            return false;
+        }
+        foreach ($this->allowedLocalRoots() as $root) {
+            $rootReal = realpath($root);
+            if ($rootReal === false) {
+                continue;
+            }
+            if ($real === $rootReal || str_starts_with($real, $rootReal . '/')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return list<string> */
+    public function allowedLocalRoots(): array
+    {
+        // Re-parse from env on demand so the constructor signature stays readable.
+        $roots = [];
+        foreach (preg_split('/[\s,]+/', self::stringEnv('ALLOWED_LOCAL_ROOTS', '/home/c4-yt')) ?: [] as $root) {
+            if ($root !== '') {
+                $roots[] = rtrim(self::normalizePath($root), '/');
+            }
+        }
+        return $roots === [] ? ['/home/c4-yt'] : $roots;
+    }
+
+    private static function stringEnv(string $key, string $default): string
+    {
+        $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
+        if ($value === false || $value === null) {
+            return $default;
+        }
+        return trim((string) $value);
+    }
+
+    private static function intEnv(string $key, int $default): int
+    {
+        $value = self::stringEnv($key, (string) $default);
+        if ($value === '' || !preg_match('/^-?\d+$/', $value)) {
+            return $default;
+        }
+        return (int) $value;
+    }
+
+    private static function boolEnv(string $key, bool $default): bool
+    {
+        $value = strtolower(self::stringEnv($key, $default ? 'true' : 'false'));
+        return in_array($value, ['1', 'true', 'yes', 'on'], true);
+    }
+
+    private static function normalizePath(string $path): string
+    {
+        if ($path === '~') {
+            $home = getenv('HOME') ?: '/home/' . (get_current_user() ?: 'c4-yt');
+            return $home;
+        }
+        if (str_starts_with($path, '~/')) {
+            $home = getenv('HOME') ?: '/home/' . (get_current_user() ?: 'c4-yt');
+            return $home . substr($path, 1);
+        }
+        return rtrim($path, '/') ?: '/';
+    }
+
+    private static function ensureDir(string $dir): void
+    {
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            throw new \RuntimeException("Cannot create runtime directory: {$dir}");
+        }
+        @chmod($dir, 0700);
+    }
+}
