@@ -18,6 +18,7 @@ use TgApp\Database;
 use TgApp\MediaProbe;
 use TgApp\Queue;
 use TgApp\SourceResolver;
+use TgApp\TargetRegistry;
 use TgApp\Util;
 
 final class Bot extends SimpleEventHandler
@@ -58,6 +59,12 @@ final class Bot extends SimpleEventHandler
             }
             $this->queue->setMeta('daemon_heartbeat', (string) time());
             $this->queue->setMeta('daemon_pid', (string) getmypid());
+            try {
+                $targets = $this->refreshKnownTargets();
+                $this->log('known targets refreshed: ' . count($targets));
+            } catch (\Throwable $e) {
+                $this->log('known targets refresh failed: ' . $e->getMessage());
+            }
             $this->log('bot started');
         } catch (\Throwable $e) {
             $this->log('startup error: ' . $e->getMessage());
@@ -118,6 +125,11 @@ final class Bot extends SimpleEventHandler
                 $this->commandTarget($message, $args);
                 return;
 
+            case 'channels':
+            case 'targets':
+                $this->commandChannels($message);
+                return;
+
             case 'upload':
                 $this->commandUpload($message, $args);
                 return;
@@ -153,22 +165,30 @@ final class Bot extends SimpleEventHandler
             $message->reply('Default target: ' . ($current !== '' ? $current : '(not set)'));
             return;
         }
-        $target = $this->normalizeTarget($raw);
-        if ($target === '') {
-            $message->reply('Usage: /target @channel_or_chat_id');
+        $targets = $this->normalizeTargets($raw);
+        if ($targets === []) {
+            $message->reply('Usage: /target <@channel|chat_id>[, <@channel|chat_id>]');
             return;
         }
-        try {
-            $info = $this->getInfo($target);
-            if (!is_array($info)) {
-                throw new \RuntimeException('Target not found');
+        foreach ($targets as $target) {
+            try {
+                $info = $this->getInfo($target);
+                if (!is_array($info)) {
+                    throw new \RuntimeException('Target not found');
+                }
+            } catch (\Throwable $e) {
+                $message->reply("Could not resolve target '{$target}': " . $e->getMessage());
+                return;
             }
-        } catch (\Throwable $e) {
-            $message->reply("Could not resolve target: " . $e->getMessage());
-            return;
         }
-        $this->queue->setChatTarget($message->chatId, $target);
-        $message->reply("✅ Default target for this chat set to: {$target}");
+        $joined = implode(', ', $targets);
+        $this->queue->setChatTarget($message->chatId, $joined);
+        try {
+            $this->refreshKnownTargets($targets);
+        } catch (\Throwable $e) {
+            $this->log('target registry refresh failed: ' . $e->getMessage());
+        }
+        $message->reply("✅ Default target(s) for this chat set to: {$joined}");
     }
 
     /** @param list<string> $args */
@@ -590,6 +610,58 @@ final class Bot extends SimpleEventHandler
         return $this->config->adminIds !== [] && in_array($senderId, $this->config->adminIds, true);
     }
 
+    private function commandChannels(Message $message): void
+    {
+        try {
+            $targets = $this->refreshKnownTargets();
+        } catch (\Throwable $e) {
+            $targets = $this->queue->listTargets();
+            if ($targets === []) {
+                $message->reply('Could not list channels: ' . $e->getMessage());
+                return;
+            }
+        }
+
+        if ($targets === []) {
+            $message->reply('No channels found. Add the bot to a channel, then send /channels again.');
+            return;
+        }
+
+        $lines = ['Channels the bot can see:'];
+        foreach ($targets as $target) {
+            $suffix = $target['username'] !== null ? ' ' . $target['username'] : '';
+            $lines[] = '• ' . $target['title'] . $suffix . ' — ' . $target['peer_id'];
+        }
+        $lines[] = '';
+        $lines[] = 'Use /target <name|id>[, <name|id>] to select one or more.';
+        $message->reply(mb_substr(implode("\n", $lines), 0, 3900));
+    }
+
+    /**
+     * Refresh the channel picker used by the web panel.
+     *
+     * @param list<string> $extra
+     * @return list<array{peer_id:string,title:string,username:?string}>
+     */
+    private function refreshKnownTargets(array $extra = []): array
+    {
+        return (new TargetRegistry($this->config, $this->queue))->refresh($extra);
+    }
+
+    /** @return list<string> */
+    private function normalizeTargets(string $raw): array
+    {
+        $parts = preg_split('/[\s,;]+/', trim($raw)) ?: [];
+        $targets = [];
+        foreach ($parts as $part) {
+            $target = $this->normalizeTarget($part);
+            if ($target !== '') {
+                $targets[strtolower($target)] ??= $target;
+            }
+        }
+        return array_values($targets);
+    }
+
     private function normalizeTarget(string $raw): string
     {
         $raw = trim($raw, " \t\n\r\0\x0B<>");
@@ -620,7 +692,8 @@ final class Bot extends SimpleEventHandler
         Caption of the media message becomes the Telegram caption.
 
         Commands:
-        /target <@channel|chat_id>   Set default target for this chat
+        /target <name|id>[, ...]      Set default target(s) for this chat
+        /channels                    List channels the bot can see
         /upload <url> | <caption>    Queue a direct URL or YouTube link
         /upload --document <url> | <caption>
         /queue                       Show recent jobs

@@ -35,7 +35,7 @@ final class Database
     private function migrate(): void
     {
         $version = (int) $this->pdo->query('PRAGMA user_version')->fetchColumn();
-        if ($version >= 2) {
+        if ($version >= 3) {
             return;
         }
 
@@ -133,6 +133,17 @@ SQL);
             }
         }
 
-        $this->pdo->exec('PRAGMA user_version = 2');
+        if ($version < 3) {
+            $this->pdo->exec(<<<'SQL'
+CREATE TABLE IF NOT EXISTS targets (
+    peer_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    username TEXT,
+    updated_at INTEGER NOT NULL
+);
+SQL);
+        }
+
+        $this->pdo->exec('PRAGMA user_version = 3');
     }
 }

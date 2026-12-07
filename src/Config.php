@@ -15,6 +15,7 @@ final class Config
 
     /**
      * @param list<int> $adminIds
+     * @param list<string> $targetChannels
      * @param list<string> $watchDirs
      * @param list<string> $watchExtensions
      */
@@ -31,6 +32,7 @@ final class Config
         public readonly string $downloadDir,
         public readonly string $webSessionDir,
         public readonly string $defaultTarget,
+        public readonly array $targetChannels,
         public readonly array $adminIds,
         public readonly string $webPasswordHash,
         public readonly string $apiToken,
@@ -126,6 +128,14 @@ final class Config
         }
         $watchDirs = array_values(array_unique($watchDirs));
 
+        $targetChannels = [];
+        foreach (preg_split('/[\s,;]+/', self::stringEnv('TARGET_CHANNELS', '')) ?: [] as $channel) {
+            if ($channel !== '') {
+                $targetChannels[] = $channel;
+            }
+        }
+        $targetChannels = array_values(array_unique($targetChannels));
+
         $defaultWatchExtensions = 'mp4,mkv,webm,mov,avi,m4v,ts,mpg,mpeg,gif,mp3,m4a,flac,ogg,opus,wav,jpg,jpeg,png,pdf,zip';
         $watchExtensions = [];
         foreach (preg_split('/[\s,]+/', strtolower(self::stringEnv('WATCH_EXTENSIONS', $defaultWatchExtensions))) ?: [] as $ext) {
@@ -152,6 +162,7 @@ final class Config
             downloadDir: $downloadDir,
             webSessionDir: $webSessionDir,
             defaultTarget: self::stringEnv('DEFAULT_TARGET', ''),
+            targetChannels: $targetChannels,
             adminIds: $adminIds,
             webPasswordHash: self::stringEnv('WEB_PASSWORD_HASH', ''),
             apiToken: self::stringEnv('API_TOKEN', ''),

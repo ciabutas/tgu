@@ -238,7 +238,7 @@ final class Queue
             'finished_at' => $now,
             'updated_at' => $now,
         ];
-        foreach (['message_id', 'file_id', 'file_unique_id', 'file_size', 'total_bytes', 'mime', 'duration', 'width', 'height', 'resolved_peer', 'thumb_path', 'bytes_done'] as $key) {
+        foreach (['message_id', 'file_id', 'file_unique_id', 'file_size', 'total_bytes', 'mime', 'duration', 'width', 'height', 'resolved_peer', 'thumb_path', 'bytes_done', 'note'] as $key) {
             if (array_key_exists($key, $result)) {
                 $fields[$key] = $result[$key];
             }
@@ -379,6 +379,62 @@ final class Queue
              ON CONFLICT(chat_id) DO UPDATE SET default_target = excluded.default_target, updated_at = excluded.updated_at'
         );
         $stmt->execute([(string) $chatId, $target, $now]);
+    }
+
+    /** @param list<array{peer_id:string,title:string,username:?string}> $targets */
+    public function replaceTargets(array $targets): void
+    {
+        $now = time();
+        $pdo = $this->pdo();
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $pdo->exec('DELETE FROM targets');
+            $stmt = $pdo->prepare('INSERT INTO targets (peer_id, title, username, updated_at) VALUES (?, ?, ?, ?)');
+            foreach ($targets as $target) {
+                $stmt->execute([
+                    (string) $target['peer_id'],
+                    (string) $target['title'],
+                    $target['username'] !== null && $target['username'] !== '' ? (string) $target['username'] : null,
+                    $now,
+                ]);
+            }
+            $pdo->exec('COMMIT');
+        } catch (\Throwable $e) {
+            try {
+                $pdo->exec('ROLLBACK');
+            } catch (\Throwable) {
+            }
+            throw $e;
+        }
+    }
+
+    /** @return list<array{peer_id:string,title:string,username:?string}> */
+    public function listTargets(): array
+    {
+        $rows = $this->pdo()->query('SELECT peer_id, title, username FROM targets ORDER BY title COLLATE NOCASE')->fetchAll();
+        return array_map(static fn (array $row): array => [
+            'peer_id' => (string) $row['peer_id'],
+            'title' => (string) $row['title'],
+            'username' => $row['username'] !== null ? (string) $row['username'] : null,
+        ], $rows);
+    }
+
+    /** @return list<string> */
+    public function knownTargetPeers(): array
+    {
+        $rows = $this->pdo()->query('SELECT target_peer, resolved_peer FROM jobs')->fetchAll();
+        $unique = [];
+        foreach ($rows as $row) {
+            foreach ([$row['target_peer'] ?? '', $row['resolved_peer'] ?? ''] as $value) {
+                foreach (preg_split('/[\s,;]+/', (string) $value) ?: [] as $item) {
+                    $item = trim($item);
+                    if ($item !== '') {
+                        $unique[strtolower($item)] = $item;
+                    }
+                }
+            }
+        }
+        return array_values($unique);
     }
 
     /** @param array<string,mixed> $data */

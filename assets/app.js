@@ -7,6 +7,7 @@
   const maxFileBytes = Number(body.dataset.maxFileBytes || 0);
   const defaultTarget = body.dataset.defaultTarget || '';
   let selectedFiles = [];
+  let knownTargets = [];
   let uploading = false;
   let refreshTimer = null;
 
@@ -82,6 +83,14 @@
     return `${Math.floor(s / 86400)}d ago`;
   };
 
+  function targetLabel(value) {
+    return splitTargets(value).map((item) => {
+      const target = knownTargets.find((candidate) => candidate.peer_id === item
+        || (candidate.username && candidate.username.toLowerCase() === item.toLowerCase()));
+      return target ? target.title : item;
+    }).join(', ');
+  }
+
   function renderJobs(jobs) {
     const tbody = $('jobsBody');
     if (!tbody) return;
@@ -125,7 +134,7 @@
       tr.appendChild(fileTd);
 
       const targetTd = document.createElement('td');
-      targetTd.textContent = job.target || defaultTarget || '—';
+      targetTd.textContent = targetLabel(job.target || defaultTarget) || '—';
       tr.appendChild(targetTd);
 
       const progTd = document.createElement('td');
@@ -234,10 +243,81 @@
     }
   }
 
+  const splitTargets = (value) => String(value || '')
+    .split(/[\s,;]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+
   function selectedTarget() {
+    const picked = [];
+    const picker = $('targetPicker');
+    if (picker) {
+      picker.querySelectorAll('input[type=checkbox]:checked').forEach((box) => picked.push(box.value));
+    }
     const input = $('targetInput');
-    const value = input ? input.value.trim() : '';
-    return value || defaultTarget;
+    const typed = input ? splitTargets(input.value) : [];
+    const merged = [...picked, ...typed];
+    if (merged.length === 0) return defaultTarget;
+    return [...new Set(merged)].join(', ');
+  }
+
+  async function loadTargets() {
+    const picker = $('targetPicker');
+    if (!picker) return;
+    try {
+      const data = await api('/api/targets');
+      const targets = data.targets || [];
+      knownTargets = targets;
+      if (targets.length === 0) {
+        picker.textContent = '';
+        picker.hidden = true;
+        return;
+      }
+      const defaults = splitTargets(data.default_target || defaultTarget);
+      let stored = [];
+      try {
+        stored = JSON.parse(localStorage.getItem('tgapp_targets') || '[]');
+      } catch {
+        stored = [];
+      }
+      const selected = Array.isArray(stored) && stored.length > 0 ? stored : defaults;
+      const input = $('targetInput');
+      if (input && splitTargets(input.value).every((value) => defaults.includes(value))) {
+        input.value = '';
+      }
+      picker.textContent = '';
+      for (const target of targets) {
+        const label = document.createElement('label');
+        label.className = 'target-option';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = target.peer_id;
+        checkbox.checked = selected.includes(target.peer_id)
+          || (target.username && selected.includes(target.username));
+        const text = document.createElement('span');
+        text.textContent = target.title || target.peer_id;
+        if (target.username) text.textContent += ` (${target.username})`;
+        label.append(checkbox, text);
+        picker.appendChild(label);
+      }
+      if (!picker.dataset.bound) {
+        picker.addEventListener('change', () => {
+          const picked = [...picker.querySelectorAll('input[type=checkbox]:checked')]
+            .map((box) => box.value);
+          if (picked.length > 0) {
+            localStorage.setItem('tgapp_targets', JSON.stringify(picked));
+          } else {
+            localStorage.removeItem('tgapp_targets');
+          }
+        });
+        picker.dataset.bound = '1';
+      }
+      picker.hidden = false;
+      await refresh();
+    } catch {
+      picker.textContent = '';
+      picker.hidden = true;
+    }
   }
 
   function setSelectedFiles(files) {
@@ -463,6 +543,7 @@
   }
 
   bind();
+  loadTargets();
   refresh();
   refreshTimer = setInterval(() => { if (!uploading) refresh(); }, 3000);
 })();

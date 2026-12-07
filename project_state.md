@@ -1,6 +1,6 @@
 # Project State — TG Uploader
 
-Last updated: **2026-12-06**
+Last updated: **2026-12-07**
 
 This file is a rebuild/operations cheat sheet. It intentionally contains **no real
 credentials**. Secrets live only in:
@@ -27,9 +27,9 @@ Input paths:
 
 Output:
 
-- media sent to a Telegram channel/group with `sendVideo`, `sendDocument`, or `sendGif`
+- media sent to one or more Telegram channels/groups with `sendVideo`, `sendDocument`, or `sendGif`
 - Bot API `file_id` and `file_unique_id` stored in SQLite and returned by the API
-- web panel with password login and live queue
+- web panel with password login, live queue, and channel-title picker
 - Bearer-token HTTP API for automation
 
 ## 2. Current deployment snapshot
@@ -49,8 +49,9 @@ Output:
 | ffmpeg / ffprobe | 7.1.5 |
 | yt-dlp | 2026.12.06 at `/home/c4-yt/.tgapp/bin/yt-dlp` |
 | Composer | 2.8.10 |
-| Queue at last check | empty (`0` jobs) |
+| Queue at last check | test history only; no pending jobs |
 | Watcher | disabled (`WATCH_DIRS` empty) |
+| Targets | two private channels configured in `TARGET_CHANNELS`; titles cached in SQLite |
 | Codec defaults | `AUTO_REMUX=true`, `AUTO_TRANSCODE=true` |
 | Service | `deploy/tgapp.service`; at last check **not installed** and a temporary `php bin/daemon.php` was running |
 | Health at last check | `php bin/check.php` → `0 failure(s), 0 warning(s)` |
@@ -85,7 +86,7 @@ Browser / API / Telegram bot / CLI / watched folder
                     thumb)
                     |
                     v
-        Telegram target channel/group
+        Telegram target channel(s)/group(s)
                     |
                     v
        jobs.file_id + jobs.message_id
@@ -158,7 +159,8 @@ API_ID=...
 API_HASH=...
 BOT_TOKEN=...
 ADMIN_IDS=...
-DEFAULT_TARGET=-100...          # or @channel
+DEFAULT_TARGET=-100...          # or @channel; comma-separated for several
+TARGET_CHANNELS=-100...,-100... # channels shown in the web picker
 WEB_PASSWORD_HASH=...
 API_TOKEN=...
 APP_URL=https://yt.c4.lt/tg
@@ -294,7 +296,7 @@ cd /home/c4-yt/htdocs/yt.c4.lt/tg
 mkdir -p data
 docker compose up -d --build
 cat data/SECRETS.txt
-nano data/.env   # set API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET, APP_URL
+nano data/.env   # set API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET, TARGET_CHANNELS, APP_URL
 docker compose restart
 docker compose exec -u www-data web php bin/check.php
 ```
@@ -368,19 +370,21 @@ the session, run `bin/login.php` again.
 | `bot/Bot.php` | MadelineProto event handler, admin commands, 2-second queue cron, watcher, heartbeat, pruning |
 | `bot/UploadService.php` | Job processing: target resolution, Telegram re-send, source processing, probe/remux/transcode, upload |
 | `src/Config.php` | `.env` loading, runtime paths, validation helpers, watcher settings |
-| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v2 |
-| `src/Queue.php` | Job/upload queue, claim transaction, retry/cancel, stats, public job shape |
+| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v3 |
+| `src/Queue.php` | Job/upload/target queue, claim transaction, retry/cancel, stats, public job shape |
+| `src/TargetRegistry.php` | Resolves channel titles through Bot API `getChat`; fills the web picker |
 | `src/SourceResolver.php` | Resolves local, web, URL, YouTube, and Telegram sources |
 | `src/MediaProbe.php` | ffprobe metadata, compatibility rules, thumbnail, remux, transcode, MIME detection |
 | `src/Util.php` | JSON/HTML escaping, URL validation, SSRF guard, async download, async process runner |
 | `src/Web/App.php` | Web login/session/CSRF, dashboard, internal web API, `/api/v1`, chunked uploads |
-| `assets/app.js` | Dashboard polling, chunked upload client, URL form, cancel/retry |
+| `assets/app.js` | Dashboard polling, chunked upload client, URL form, channel picker, cancel/retry |
 | `assets/app.css` | Dashboard styling |
 | `bin/setup.php` | Creates runtime directories, `.env`, `SECRETS.txt` |
 | `bin/check.php` | Environment/database/session/daemon health check |
 | `bin/daemon.php` | MadelineProto bot daemon entrypoint (systemd target) |
 | `bin/login.php` | Bot-token login/session verification |
 | `bin/enqueue.php` | CLI job queueing (`local`, `url`, `youtube`) |
+| `bin/targets.php` | Refreshes the web channel picker cache without restarting the daemon |
 | `bin/hash-password.php` | Generates and optionally writes `WEB_PASSWORD_HASH` |
 | `deploy/tgapp.service` | systemd unit |
 | `deploy/nginx-tg.conf` | Optional nginx pretty-route snippet and internal-dir denials |
@@ -405,6 +409,7 @@ the session, run `bin/login.php` again.
 | `KEEP_SOURCES` | `false`; if false, downloaded/web temp files are deleted after job completion |
 | `ALLOW_YOUTUBE` | `true` |
 | `ALLOW_PRIVATE_URLS` | `false`; keep false on an untrusted host (SSRF protection) |
+| `TARGET_CHANNELS` | comma/space-separated channel IDs or `@usernames` shown in the web picker; titles come from Bot API `getChat` |
 | `ALLOWED_LOCAL_ROOTS` | `/home/c4-yt`; local/watch/CLI paths must resolve inside this |
 | `YTDLP_BIN` | use `/home/c4-yt/.tgapp/bin/yt-dlp`, not the distro binary |
 | `YTDLP_COOKIES` | optional Netscape cookie file for age/region-restricted videos |
@@ -419,14 +424,15 @@ the session, run `bin/login.php` again.
 After changing `.env`, restart the daemon. PHP-FPM reads `.env` per request, so web-side
 settings usually take effect without an FPM restart.
 
-## 8. Database schema (v2)
+## 8. Database schema (v3)
 
 SQLite file: `/home/c4-yt/.tgapp/db/queue.sqlite`
 
 | Table | Purpose |
 | --- | --- |
-| `jobs` | one upload job; status, source, target, progress, file metadata, `file_id`, retry state, informational `note` (codec/remux/transcode fallback reason) |
-| `chat_settings` | per-chat default target set by `/target` |
+| `jobs` | one upload job; status, source, one or more targets, progress, file metadata, `file_id`, retry state, informational `note` (codec/remux/transcode/fallback reason) |
+| `chat_settings` | per-chat default target(s) set by `/target` |
+| `targets` | channel picker cache: `peer_id`, resolved `title`, optional `username`, `updated_at` |
 | `uploads` | in-progress browser/API chunk upload sessions |
 | `login_attempts` | web login rate limiting by IP |
 | `meta` | daemon heartbeat and PID |
@@ -439,8 +445,9 @@ with `failed` or `canceled` as terminal outcomes.
 `Queue::claim()` uses `BEGIN IMMEDIATE` and updates the row only if it is still `queued`, so
 multiple web requests are safe, but only one daemon should run.
 
-Schema versions: v1 is the initial schema; v2 adds `jobs.note` (`PRAGMA user_version = 2`).
-If you add columns/tables, add a new migration step instead of editing the initial schema only.
+Schema versions: v1 is the initial schema; v2 adds `jobs.note`; v3 adds the `targets` channel
+picker cache (`PRAGMA user_version = 3`). If you add columns/tables, add a new migration step
+instead of editing the initial schema only.
 
 Useful inspection commands:
 
@@ -458,7 +465,8 @@ All commands are restricted to `ADMIN_IDS`.
 
 | Command | Action |
 | --- | --- |
-| `/target <@channel\|chat_id>` | Set target for this chat; `/target` alone shows current |
+| `/target <name\|id>[, ...]` | Set one or more targets for this chat; `/target` alone shows current |
+| `/channels` or `/targets` | Refresh/list known channels with titles and IDs |
 | `/upload <url> \| <caption>` | Queue direct URL/YouTube link |
 | `/upload --document <url> \| <caption>` | Force document |
 | `/queue` or `/jobs` | Show ten most recent jobs |
@@ -472,8 +480,9 @@ Sending/forwarding a video, GIF, round video, or document queues it. The media c
 the Telegram caption.
 
 Targets can be `@username`, a numeric ID such as `-100...`, or a `t.me` link; the bot
-normalizes common forms. The bot must be a member/admin of the target and, for channels, have
-"Post messages" permission. Numeric IDs are the most reliable.
+normalizes common forms. Multiple targets are comma/space separated. The bot must be a
+member/admin of every target and, for channels, have "Post messages" permission. Numeric IDs
+are the most reliable for private channels; the web panel resolves and displays titles.
 
 ## 10. HTTP API and web routes
 
@@ -502,6 +511,7 @@ Examples:
 | `GET` | `/api/v1/jobs/<id>` | job details |
 | `GET` | `/api/v1/jobs/<id>/wait` | long-poll up to ~55s |
 | `POST` | `/api/v1/jobs/<id>/cancel` | cancel job |
+| `GET` | `/api/v1/targets` | cached channel titles for the web picker |
 | `POST` | `/api/v1/uploads` | initialize chunked upload |
 | `PUT` | `/api/v1/uploads/<id>/<index>` | upload raw chunk |
 | `POST` | `/api/v1/uploads/<id>/complete` | assemble and queue |
@@ -515,6 +525,7 @@ Authentication: `Authorization: Bearer <API_TOKEN>` or `X-API-Token`.
 | --- | --- | --- |
 | `GET` | `/api/me` | auth state + CSRF token |
 | `GET` | `/api/stats` | stats/daemon/config |
+| `GET` | `/api/targets` | cached channel titles/default target |
 | `GET` | `/api/jobs` | list jobs |
 | `POST` | `/api/jobs` | queue URL job |
 | `GET` | `/api/jobs/<id>` | job details |
@@ -575,8 +586,17 @@ Keep these when rebuilding or refactoring:
 - **`KEEP_SOURCES=false`** deletes downloaded/web temp files but never deletes original local
   files.
 - **`SPLIT_LARGE` is loaded but not implemented.** Do not promise >2 GB splitting.
+- **Multi-target jobs prepare once.** `UploadService` resolves all targets, downloads/probes/
+  remuxes/transcodes the source once, then sends the prepared file to each peer. Telegram
+  re-sends reuse the existing `file_id`. A job is `done` only if every target succeeds; a
+  partial failure reports the delivered count in `error`.
+- **Bots cannot call `messages.getDialogs`.** The target picker is populated by
+  `TargetRegistry`, which calls Bot API `getChat` for `TARGET_CHANNELS`, `DEFAULT_TARGET`,
+  cached targets, and channel IDs seen in job history. Remove or bypass that call and the web
+  picker will be empty.
 - **Job retries** use exponential backoff (`15s * 2^(attempt-1)`, capped at 600s) up to
-  `max_attempts` (default 3).
+  `max_attempts` (default 3). A multi-target job retry may resend to targets that already
+  succeeded; check the partial-failure message first.
 - **The daemon heartbeat** is written every queue tick (2s). The panel/check considers it
   stale after 15s and recovers stale jobs after 300s.
 - **The web session cookie path** is `APP_URL`'s path (`/tg`). Changing `APP_URL` changes the
@@ -593,6 +613,8 @@ Keep these when rebuilding or refactoring:
 | Bot rejects everyone | `ADMIN_IDS` empty or wrong numeric ID | Send `/id`, add `sender_id` to `ADMIN_IDS`, restart |
 | `No target configured` | `DEFAULT_TARGET` empty and no `/target` | Set `DEFAULT_TARGET` or `/target @channel` |
 | `Cannot resolve target` | bot not admin/member, wrong ID, or private invite link | Add bot as admin with post permission; prefer numeric `-100...` |
+| Web channel picker is empty | `TARGET_CHANNELS` empty, Bot API unreachable, or targets table not refreshed | Set `TARGET_CHANNELS`, run `php bin/targets.php` or bot `/channels` |
+| Job sent twice after retry | multi-target partial failure then retried | Check the job `error`/`note`; remove already-delivered targets before retry |
 | `MEDIA_INVALID` on re-send | expired `file_reference` or high-level `BotApiFileId` path | Keep `inputDocument` path; re-fetch/forward the media again |
 | Video arrives as a document | codec/container not Telegram-compatible (often AV1/VP9/Opus from YouTube) | Keep `AUTO_REMUX=true` and `AUTO_TRANSCODE=true`; `yt-dlp` now prefers H.264/AAC; the job `note`/panel explains the fallback |
 | YouTube fails | outdated `yt-dlp`, missing cookies, region/age restriction | Update standalone `yt-dlp`; set `YTDLP_COOKIES` |
@@ -667,7 +689,9 @@ Important: `/home/c4-yt/.tgapp/logs/daemon.out` only exists for the temporary
 - [ ] `/api/v1/health` works with the Bearer token.
 - [ ] Web login works at `https://yt.c4.lt/tg/`.
 - [ ] Small browser upload completes and returns a `file_id`.
-- [ ] Bot `/start`, `/id`, `/target` work.
+- [ ] Bot `/start`, `/id`, `/target`, `/channels` work.
+- [ ] Web picker shows channel titles rather than numeric IDs.
+- [ ] Selecting two channels sends one media item to both.
 - [ ] Forwarded/sent media is re-sent to the target.
 - [ ] URL and YouTube jobs complete.
 - [ ] Failed job can be retried and canceled.

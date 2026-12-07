@@ -77,9 +77,15 @@ Status values: `queued`, `starting`, `downloading`, `probing`, `uploading`, `don
 After a successful send, `file_id` and `file_unique_id` contain the Bot API identifiers. Keep
 `file_id` if you want to re-send the same media without uploading it again.
 
-`note` is informational: for example, it explains why a video fell back to a document or that the
-file was remuxed/transcoded for Telegram playback. Requesting `kind: "video"` also allows a
-transcode when the automatic verdict would be a document.
+`note` is informational: for example, it explains why a video fell back to a document, that the
+file was remuxed/transcoded for Telegram playback, or that it was sent to several targets.
+Requesting `kind: "video"` also allows a transcode when the automatic verdict would be a
+document.
+
+`target` is stored as a comma-separated string. Multiple targets may be supplied as a
+comma-separated string or as a JSON array; the worker prepares the source once and sends it
+to each target. The job is marked `done` only when every target succeeds. A partial failure
+includes the delivered count in `error`.
 
 ## Health
 
@@ -100,6 +106,30 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
   "$BASE?r=%2Fapi%2Fv1%2Fhealth"
 ```
 
+## Targets
+
+### `GET /api/v1/targets`
+
+Returns the channel picker cache: titles resolved through the Bot API from
+`TARGET_CHANNELS`, `DEFAULT_TARGET`, and previous job targets. Private channels are included
+with their numeric `-100...` ID and a `null` username. The list is refreshed by the worker at
+startup, by `/channels` in the bot, or manually with `php bin/targets.php`.
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "$BASE?r=%2Fapi%2Fv1%2Ftargets"
+```
+
+```json
+{
+  "targets": [
+    {"peer_id": "-1001111111111", "title": "My channel", "username": null},
+    {"peer_id": "-1002222222222", "title": "Second channel", "username": "@second"}
+  ],
+  "default_target": "-1001111111111"
+}
+```
+
 ## Queue URL / YouTube
 
 ### `POST /api/v1/jobs`
@@ -110,7 +140,7 @@ Body:
 | --- | --- | --- |
 | `url` | string | Required. http(s) URL (`source` is also accepted). |
 | `type` | string | `auto` (default), `url`, or `youtube`. |
-| `target` | string | Target channel/chat; falls back to `DEFAULT_TARGET`. |
+| `target` | string \| string[] | Target channel(s)/chat(s); falls back to `DEFAULT_TARGET`. |
 | `caption` | string | Up to 1024 characters. |
 | `kind` | string | `auto` (default), `video`, `document`, or `gif`. |
 | `parse_mode` | string | `text` (default), `html`, or `markdown`. |
@@ -131,6 +161,16 @@ curl -sS -X POST \
     "kind": "auto",
     "parse_mode": "text"
   }'
+```
+
+Send the same source to two channels by passing an array:
+
+```json
+{
+  "url": "https://example.com/video.mp4",
+  "target": ["-1001111111111", "-1002222222222"],
+  "caption": "Both channels"
+}
 ```
 
 ```json
@@ -200,7 +240,7 @@ root and assembled only after the final chunk.
 | `name` | string | File name shown in Telegram. |
 | `size` | integer | Exact size in bytes, at most `MAX_FILE_BYTES`. |
 | `mime` | string | Optional; inferred from the extension. |
-| `target` | string | Optional if `DEFAULT_TARGET` is set. |
+| `target` | string \| string[] | Optional if `DEFAULT_TARGET` is set. |
 | `caption` | string | Up to 1024 characters. |
 | `kind` | string | `auto`, `video`, `document`, or `gif`. |
 | `parse_mode` | string | `text`, `html`, or `markdown`. |

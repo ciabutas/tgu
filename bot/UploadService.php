@@ -39,15 +39,25 @@ final class UploadService
         $terminal = false;
 
         try {
-            if ($target === '') {
+            $targets = $this->targetList($target);
+            if ($targets === []) {
                 throw new \RuntimeException('No target configured. Use /target <@channel|chat_id> in the bot or set DEFAULT_TARGET in .env.');
             }
 
-            $resolvedTarget = $this->resolveTarget($target);
+            $resolvedTargets = [];
+            foreach ($targets as $label) {
+                $resolvedTargets[] = [
+                    'label' => $label,
+                    'peer' => $this->resolveTarget($label),
+                ];
+            }
+            $targetLabel = implode(', ', $targets);
+            $resolvedLabel = implode(', ', array_map(static fn (array $t): string => (string) $t['peer'], $resolvedTargets));
             $this->queue->update($id, [
-                'target_peer' => $target,
-                'resolved_peer' => (string) $resolvedTarget,
+                'target_peer' => $targetLabel,
+                'resolved_peer' => $resolvedLabel,
             ]);
+            $job['target_peer'] = $targetLabel;
 
             $meta = [];
             if (($job['source_meta'] ?? '') !== '' && $job['source_meta'] !== null) {
@@ -57,16 +67,45 @@ final class UploadService
                 }
             }
 
+            $results = [];
+            $errors = [];
+            $note = null;
             if ($job['source_type'] === 'telegram') {
-                $result = $this->processTelegramMedia($job, $meta, $resolvedTarget);
+                foreach ($resolvedTargets as $resolvedTarget) {
+                    try {
+                        $results[] = $this->processTelegramMedia($job, $meta, $resolvedTarget['peer']);
+                    } catch (\Throwable $e) {
+                        $errors[] = $resolvedTarget['label'] . ': ' . $e->getMessage();
+                    }
+                }
             } else {
-                $result = $this->processLocalSource($job, $resolvedTarget, $cleanup);
+                $prepared = $this->prepareLocalSource($job, $cleanup);
+                $note = $prepared['note'] ?? null;
+                foreach ($resolvedTargets as $resolvedTarget) {
+                    try {
+                        $results[] = $this->sendPrepared($job, $prepared, $resolvedTarget['peer']);
+                    } catch (\Throwable $e) {
+                        $errors[] = $resolvedTarget['label'] . ': ' . $e->getMessage();
+                    }
+                }
             }
 
+            if ($errors !== []) {
+                $partial = count($results) > 0 ? 'Delivered to ' . count($results) . ' of ' . count($resolvedTargets) . ' targets. ' : '';
+                $this->queue->update($id, ['note' => $note]);
+                throw new \RuntimeException($partial . implode('; ', $errors));
+            }
+
+            $result = $results[0];
+            if (count($results) > 1) {
+                $result['note'] = trim((string) ($note ?? '') . '; sent to ' . count($results) . ' targets', '; ');
+            } elseif ($note !== null) {
+                $result['note'] = $note;
+            }
             $this->queue->complete($id, $result);
             $success = true;
             $this->notifyDone($job, $result);
-            $this->log("job #{$id} complete -> {$target} (message {$result['message_id']})");
+            $this->log("job #{$id} complete -> {$targetLabel} (message {$result['message_id']})");
         } catch (\Throwable $e) {
             $status = $this->queue->fail($id, $e->getMessage());
             $terminal = in_array($status, ['failed', 'canceled'], true);
@@ -108,6 +147,21 @@ final class UploadService
             return $info;
         }
         return $target;
+    }
+
+    /** @return list<string> */
+    private function targetList(string $raw): array
+    {
+        $parts = preg_split('/[\s,;]+/', trim($raw)) ?: [];
+        $unique = [];
+        foreach ($parts as $part) {
+            $part = trim($part);
+            if ($part === '') {
+                continue;
+            }
+            $unique[strtolower($part)] ??= $part;
+        }
+        return array_values($unique);
     }
 
     /**
@@ -207,11 +261,13 @@ final class UploadService
     }
 
     /**
+     * Resolve/download/probe a local, web, URL or YouTube source once.
+     *
      * @param array<string,mixed> $job
      * @param list<string> $cleanup
      * @return array<string,mixed>
      */
-    private function processLocalSource(array $job, string|int $target, array &$cleanup): array
+    private function prepareLocalSource(array $job, array &$cleanup): array
     {
         $id = (int) $job['id'];
         $type = (string) $job['source_type'];
@@ -365,28 +421,50 @@ final class UploadService
             'bytes_done' => 0,
         ]);
 
-        $message = $this->send(
-            job: $job,
-            target: $target,
-            file: new LocalFile($path),
-            thumbPath: $thumb,
-            name: $name,
-            mime: $mime,
-            kind: $kind,
-            duration: $duration,
-            width: $width,
-            height: $height,
-            totalBytes: $size,
-        );
-
-        return $this->resultFromMessage($message, $size) + [
-            'file_path' => $path,
-            'file_name' => $name,
-            'file_size' => $size,
+        return [
+            'path' => $path,
+            'name' => $name,
             'mime' => $mime,
+            'size' => $size,
+            'kind' => $kind,
             'duration' => $duration,
             'width' => $width,
             'height' => $height,
+            'thumb' => $thumb,
+            'note' => $note,
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $job
+     * @param array<string,mixed> $prepared
+     * @return array<string,mixed>
+     */
+    private function sendPrepared(array $job, array $prepared, string|int $target): array
+    {
+        $message = $this->send(
+            job: $job,
+            target: $target,
+            file: new LocalFile((string) $prepared['path']),
+            thumbPath: $prepared['thumb'] !== null ? (string) $prepared['thumb'] : null,
+            name: (string) $prepared['name'],
+            mime: (string) $prepared['mime'],
+            kind: (string) $prepared['kind'],
+            duration: $prepared['duration'] !== null ? (int) $prepared['duration'] : null,
+            width: $prepared['width'] !== null ? (int) $prepared['width'] : null,
+            height: $prepared['height'] !== null ? (int) $prepared['height'] : null,
+            totalBytes: (int) $prepared['size'],
+        );
+
+        return $this->resultFromMessage($message, (int) $prepared['size']) + [
+            'file_path' => (string) $prepared['path'],
+            'file_name' => (string) $prepared['name'],
+            'file_size' => (int) $prepared['size'],
+            'mime' => (string) $prepared['mime'],
+            'duration' => $prepared['duration'],
+            'width' => $prepared['width'],
+            'height' => $prepared['height'],
+            'note' => $prepared['note'],
         ];
     }
 

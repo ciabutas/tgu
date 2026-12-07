@@ -60,6 +60,8 @@ ADMIN_IDS=
 # Default destination for jobs started by the web panel/API and CLI.
 # Example: @my_channel or -1001234567890
 DEFAULT_TARGET=
+# Channels shown in the web target picker (IDs or @usernames, comma separated).
+TARGET_CHANNELS=
 
 # Generated secrets. Change the password with: php bin/hash-password.php 'new-password' --write
 WEB_PASSWORD_HASH={$hash}

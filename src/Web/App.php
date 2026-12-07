@@ -127,6 +127,9 @@ final class App
         if ($path === '/jobs' && $method === 'GET') {
             $this->listJobs();
         }
+        if ($path === '/targets' && $method === 'GET') {
+            $this->listTargets();
+        }
         if ($path === '/jobs' && $method === 'POST') {
             $this->createUrlJob();
         }
@@ -168,6 +171,9 @@ final class App
         }
         if ($path === '/jobs' && $method === 'GET') {
             $this->listJobs();
+        }
+        if ($path === '/targets' && $method === 'GET') {
+            $this->listTargets();
         }
         if (preg_match('#^/jobs/(\d+)$#', $path, $m) && $method === 'GET') {
             $job = $this->queue->publicJob($this->queue->get((int) $m[1]));
@@ -217,9 +223,9 @@ final class App
             $this->error('YouTube mode requires a YouTube URL and ALLOW_YOUTUBE=true', 422);
         }
 
-        $target = trim((string) ($body['target'] ?? ''));
+        $target = $this->normalizeTargets($body['target'] ?? '');
         if ($target === '') {
-            $target = $this->config->defaultTarget;
+            $target = $this->normalizeTargets($this->config->defaultTarget);
         }
         if ($target === '') {
             $this->error('No target configured', 422);
@@ -268,6 +274,34 @@ final class App
         Util::json(['jobs' => $jobs, 'stats' => $this->queue->stats()]);
     }
 
+    private function listTargets(): void
+    {
+        Util::json([
+            'targets' => $this->queue->listTargets(),
+            'default_target' => $this->normalizeTargets($this->config->defaultTarget),
+        ]);
+    }
+
+    private function normalizeTargets(mixed $value): string
+    {
+        $items = is_array($value) ? $value : preg_split('/[\s,;]+/', (string) $value);
+        $unique = [];
+        foreach ($items ?: [] as $item) {
+            if (!is_string($item) && !is_int($item)) {
+                continue;
+            }
+            $item = trim((string) $item);
+            if ($item === '') {
+                continue;
+            }
+            $unique[strtolower($item)] ??= $item;
+            if (count($unique) >= 20) {
+                break;
+            }
+        }
+        return implode(', ', array_values($unique));
+    }
+
     private function stats(): void
     {
         $heartbeat = $this->queue->getMeta('daemon_heartbeat');
@@ -305,9 +339,9 @@ final class App
         if ($size > $this->config->maxFileBytes) {
             $this->error('File exceeds the configured maximum of ' . Util::formatBytes($this->config->maxFileBytes), 413);
         }
-        $target = trim((string) ($body['target'] ?? ''));
+        $target = $this->normalizeTargets($body['target'] ?? '');
         if ($target === '') {
-            $target = $this->config->defaultTarget;
+            $target = $this->normalizeTargets($this->config->defaultTarget);
         }
         if ($target === '') {
             $this->error('No target configured', 422);
@@ -838,6 +872,15 @@ HTML;
     <div class="card"><span class="card-label">Failed</span><strong id="statFailed">–</strong></div>
   </section>
 
+  <section class="panel destinations">
+    <h2>Destinations</h2>
+    <p class="muted">Select one or more channels. Leave all unchecked to use the configured default target.</p>
+    <div id="targetPicker" class="target-options" hidden></div>
+    <label>Additional target(s)
+      <input type="text" id="targetInput" placeholder="@channel, -100… (comma separated)" value="{$defaultTarget}">
+    </label>
+  </section>
+
   <div class="grid">
     <section class="panel">
       <h2>Upload a file</h2>
@@ -848,9 +891,6 @@ HTML;
           <span id="fileLabel">Choose videos or documents, or drop them here</span>
         </label>
         <div class="row">
-          <label>Target
-            <input type="text" id="targetInput" placeholder="@channel or -100…" value="{$defaultTarget}">
-          </label>
           <label>Kind
             <select id="kindInput">
               <option value="auto">Auto (video when compatible)</option>
