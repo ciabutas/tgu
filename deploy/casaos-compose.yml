@@ -1,0 +1,104 @@
+# CasaOS "Install a customized app" / Portainer stack compose.
+#
+# 1. Build and push the image first (see README / docs below), then replace IMAGE below.
+# 2. In CasaOS: App Store -> Custom Install -> Import Docker Compose.
+# 3. After first start, open File Manager / SSH and edit:
+#      /DATA/AppData/tg-uploader/data/.env
+#    Set API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET, TARGET_CHANNELS.
+# 4. Restart the app. Read the generated web password from:
+#      /DATA/AppData/tg-uploader/data/SECRETS.txt
+
+name: tg-uploader
+
+services:
+  web:
+    image: ghcr.io/YOUR_GITHUB_USER/tg-uploader:latest
+    container_name: tg-uploader-web
+    command: ["web"]
+    environment:
+      TGAPP_RUNTIME: /data
+      PUID: "1000"
+      PGID: "1000"
+    ports:
+      - target: 80
+        published: "8080"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: /DATA/AppData/tg-uploader/data
+        target: /data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS 'http://127.0.0.1/tg/index.php?r=%2Fhealth' >/dev/null
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    x-casaos:
+      envs:
+        - container: TGAPP_RUNTIME
+          description:
+            en_us: Runtime data directory inside the container.
+        - container: PUID
+          description:
+            en_us: User ID that owns /data files (usually 1000 on CasaOS).
+        - container: PGID
+          description:
+            en_us: Group ID that owns /data files.
+      ports:
+        - container: "80"
+          description:
+            en_us: Web panel port.
+      volumes:
+        - container: /data
+          description:
+            en_us: Persistent runtime data (.env, session, SQLite DB, logs, uploads).
+
+  worker:
+    image: ghcr.io/YOUR_GITHUB_USER/tg-uploader:latest
+    container_name: tg-uploader-worker
+    command: ["worker"]
+    environment:
+      TGAPP_RUNTIME: /data
+      PUID: "1000"
+      PGID: "1000"
+    volumes:
+      - type: bind
+        source: /DATA/AppData/tg-uploader/data
+        target: /data
+    depends_on:
+      - web
+    restart: unless-stopped
+    stop_grace_period: 30s
+    x-casaos:
+      envs:
+        - container: TGAPP_RUNTIME
+          description:
+            en_us: Runtime data directory inside the container.
+      volumes:
+        - container: /data
+          description:
+            en_us: Shared persistent runtime data (same as web).
+
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: web
+  author: tg-uploader
+  category: Media
+  description:
+    en_us: Self-hosted Telegram uploader powered by MadelineProto. Upload files up to 2 GB through a bot, with a web panel, queue, multi-channel targets, and yt-dlp/URL support. After first start edit /DATA/AppData/tg-uploader/data/.env with BOT_TOKEN/API_ID/API_HASH/ADMIN_IDS, then restart.
+  developer: tg-uploader
+  icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
+  screenshot_link: []
+  tagline:
+    en_us: Upload large files to Telegram channels via web panel or bot.
+  thumbnail: ""
+  title:
+    en_us: TG Uploader
+  index: /tg/
+  port_map: "8080"
+  scheme: http
