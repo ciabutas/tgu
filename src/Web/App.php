@@ -844,8 +844,8 @@ HTML;
       <p class="muted">Chunked upload, {$chunkSize} bytes per request. The file is assembled outside the web root.</p>
       <form id="fileForm">
         <label class="dropzone" id="dropzone">
-          <input type="file" id="fileInput">
-          <span id="fileLabel">Choose a video or document, or drop it here</span>
+          <input type="file" id="fileInput" multiple>
+          <span id="fileLabel">Choose videos or documents, or drop them here</span>
         </label>
         <div class="row">
           <label>Target
@@ -863,7 +863,7 @@ HTML;
         <label>Caption
           <textarea id="captionInput" maxlength="1024" rows="2" placeholder="Optional caption"></textarea>
         </label>
-        <button type="submit" id="fileSubmit">Upload file</button>
+        <button type="submit" id="fileSubmit">Upload files</button>
       </form>
       <div id="uploadProgress" class="progress-wrap" hidden>
         <div class="progress"><div id="uploadBar"></div></div>

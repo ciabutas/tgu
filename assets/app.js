@@ -6,7 +6,7 @@
   const csrf = body.dataset.csrf || '';
   const maxFileBytes = Number(body.dataset.maxFileBytes || 0);
   const defaultTarget = body.dataset.defaultTarget || '';
-  let selectedFile = null;
+  let selectedFiles = [];
   let uploading = false;
   let refreshTimer = null;
 
@@ -232,40 +232,40 @@
     return value || defaultTarget;
   }
 
-  function setSelectedFile(file) {
-    selectedFile = file || null;
+  function setSelectedFiles(files) {
+    if (uploading) {
+      toast('Upload in progress; wait for it to finish before selecting new files', true);
+      return;
+    }
+    selectedFiles = Array.from(files || []).filter(Boolean);
     const label = $('fileLabel');
     if (label) {
-      label.textContent = selectedFile
-        ? `${selectedFile.name} · ${fmtBytes(selectedFile.size)}`
-        : 'Choose a video or document, or drop it here';
+      if (selectedFiles.length === 0) {
+        label.textContent = 'Choose videos or documents, or drop them here';
+      } else if (selectedFiles.length === 1) {
+        const file = selectedFiles[0];
+        label.textContent = `${file.name} · ${fmtBytes(file.size)}`;
+      } else {
+        const total = selectedFiles.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+        label.textContent = `${selectedFiles.length} files selected · ${fmtBytes(total)}`;
+      }
     }
-    if (selectedFile && maxFileBytes && selectedFile.size > maxFileBytes) {
-      toast(`File is larger than the ${fmtBytes(maxFileBytes)} limit`, true);
+    const tooLarge = selectedFiles.find((file) => maxFileBytes && file.size > maxFileBytes);
+    if (tooLarge) {
+      toast(`"${tooLarge.name}" is larger than the ${fmtBytes(maxFileBytes)} limit`, true);
     }
   }
 
-  async function uploadFile(file) {
-    if (uploading) return;
-    if (!file) { toast('Choose a file first', true); return; }
-    if (maxFileBytes && file.size > maxFileBytes) {
-      toast(`File exceeds the ${fmtBytes(maxFileBytes)} limit`, true);
-      return;
-    }
-    const target = selectedTarget();
-    if (!target) { toast('Set a target first', true); return; }
-
-    uploading = true;
-    const submit = $('fileSubmit');
-    if (submit) submit.disabled = true;
+  async function uploadOne(file, index, total, target) {
     const wrap = $('uploadProgress');
     const bar = $('uploadBar');
     const text = $('uploadText');
     if (wrap) wrap.hidden = false;
-    const setProgress = (done, total, suffix = '') => {
-      const pct = total > 0 ? (done / total) * 100 : 0;
+    const prefix = total > 1 ? `[${index + 1}/${total}] ${file.name} · ` : '';
+    const setProgress = (done, totalBytes, suffix = '') => {
+      const pct = totalBytes > 0 ? (done / totalBytes) * 100 : 0;
       if (bar) bar.style.width = `${pct.toFixed(2)}%`;
-      if (text) text.textContent = `${pct.toFixed(1)}% · ${fmtBytes(done)} / ${fmtBytes(total)}${suffix}`;
+      if (text) text.textContent = `${prefix}${pct.toFixed(1)}% · ${fmtBytes(done)} / ${fmtBytes(totalBytes)}${suffix}`;
     };
     setProgress(0, file.size);
 
@@ -301,20 +301,65 @@
       }
 
       const done = await api(`/api/uploads/${uploadId}/complete`, { method: 'POST' });
-      uploadId = null;
-      toast(`Queued job #${done.id}`);
-      setSelectedFile(null);
-      if ($('fileInput')) $('fileInput').value = '';
-      await refresh();
+      return { ok: true, id: done.id, name: file.name };
     } catch (e) {
-      toast(e.message, true);
       if (uploadId) {
         try { await api(`/api/uploads/${uploadId}`, { method: 'DELETE' }); } catch { /* ignore */ }
+      }
+      return { ok: false, name: file.name, error: e.message || String(e) };
+    }
+  }
+
+  async function uploadSelectedFiles() {
+    if (uploading) return;
+    const files = selectedFiles.length > 0 ? selectedFiles : Array.from((($('fileInput') || {}).files) || []);
+    if (files.length === 0) { toast('Choose files first', true); return; }
+    const tooLarge = files.find((file) => maxFileBytes && file.size > maxFileBytes);
+    if (tooLarge) {
+      toast(`"${tooLarge.name}" exceeds the ${fmtBytes(maxFileBytes)} limit`, true);
+      return;
+    }
+    const target = selectedTarget();
+    if (!target) { toast('Set a target first', true); return; }
+
+    uploading = true;
+    const submit = $('fileSubmit');
+    if (submit) submit.disabled = true;
+    const wrap = $('uploadProgress');
+    const bar = $('uploadBar');
+    const text = $('uploadText');
+    if (wrap) wrap.hidden = false;
+    if (bar) bar.style.width = '0%';
+    if (text) text.textContent = `Starting upload of ${files.length} file(s)...`;
+
+    const results = [];
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const result = await uploadOne(files[i], i, files.length, target);
+        results.push(result);
+        if (result.ok) {
+          toast(`Queued ${i + 1}/${files.length}: #${result.id}${files.length === 1 ? '' : ` (${result.name})`}`);
+        } else {
+          toast(`Failed ${i + 1}/${files.length}: ${result.name} — ${result.error}`, true);
+        }
+        await refresh();
       }
     } finally {
       uploading = false;
       if (submit) submit.disabled = false;
-      setTimeout(() => { if (wrap) wrap.hidden = true; }, 2500);
+      const okCount = results.filter((r) => r.ok).length;
+      const failCount = results.length - okCount;
+      if (text) {
+        text.textContent = failCount > 0
+          ? `Finished: ${okCount} queued, ${failCount} failed.`
+          : `Finished: ${okCount} file(s) queued.`;
+      }
+      if (failCount === 0) {
+        setSelectedFiles([]);
+        if ($('fileInput')) $('fileInput').value = '';
+        if ($('captionInput')) $('captionInput').value = '';
+      }
+      setTimeout(() => { if (wrap && !uploading) wrap.hidden = true; }, 3500);
     }
   }
 
@@ -338,20 +383,19 @@
         dz.classList.remove('dragging');
       }));
       dz.addEventListener('drop', (e) => {
-        const file = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files[0] : null;
-        if (file) setSelectedFile(file);
+        const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+        if (files.length > 0) setSelectedFiles(files);
       });
     }
 
     if ($('fileInput')) {
-      $('fileInput').addEventListener('change', (e) => setSelectedFile(e.target.files[0] || null));
+      $('fileInput').addEventListener('change', (e) => setSelectedFiles(e.target.files || []));
     }
 
     if ($('fileForm')) {
       $('fileForm').addEventListener('submit', (e) => {
         e.preventDefault();
-        const file = selectedFile || ($('fileInput') && $('fileInput').files[0]);
-        uploadFile(file);
+        uploadSelectedFiles();
       });
     }
 
