@@ -406,7 +406,7 @@ final class UploadService
         $lastUi = 0.0;
         $lastPercent = -1.0;
 
-        $callback = function (float $percent, float $speed, float $time) use ($id, $totalBytes, &$lastUi, &$lastPercent, $deferred): void {
+        $callback = function (float $percent, float $speed, float $time) use ($id, $job, $totalBytes, &$lastUi, &$lastPercent, $deferred): void {
             if ($this->queue->isCanceled($id)) {
                 $deferred->cancel(new \RuntimeException('Canceled by user'));
                 return;
