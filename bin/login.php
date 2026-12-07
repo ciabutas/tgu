@@ -30,7 +30,9 @@ $settings = new Settings();
 $settings->getAppInfo()
     ->setApiId($config->apiId)
     ->setApiHash($config->apiHash);
-$settings->getLogger()->setLevel($config->debug ? Logger::VERBOSE : Logger::NOTICE);
+$settings->getLogger()
+    ->setLevel($config->debug ? Logger::VERBOSE : Logger::NOTICE)
+    ->setExtra($config->logDir . '/MadelineProto.log');
 $settings->getFiles()
     ->setUploadParallelChunks($config->uploadParallelChunks)
     ->setDownloadParallelChunks($config->downloadParallelChunks);

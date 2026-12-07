@@ -7,12 +7,17 @@ panel uses the session-based `/api/...` routes internally.
 
 The API root is `https://yt.c4.lt/tg/index.php?r=%2Fapi%2Fv1`; individual endpoints append
 their path to the encoded `r` value, as shown below. The `r` parameter is required by the
-current nginx setup. Other query parameters (for example `limit`) can be sent normally after
-it.
+current host nginx setup. Other query parameters (for example `limit`) can be sent normally
+after it. Docker's bundled nginx also accepts pretty paths such as `/tg/api/v1/health`.
 
 ```bash
+# Host install
 TOKEN=$(awk '/^API token:/ {print $3}' /home/c4-yt/.tgapp/SECRETS.txt)
 BASE='https://yt.c4.lt/tg/index.php'
+
+# Docker install (default port 8080)
+# TOKEN=$(awk '/^API token:/ {print $3}' data/SECRETS.txt)
+# BASE='http://SERVER-IP:8080/tg/index.php'
 ```
 
 Send the token on every `/api/v1` request:
@@ -26,8 +31,8 @@ Authorization: Bearer <API_TOKEN>
 
 There is also a small unauthenticated endpoint at
 `https://yt.c4.lt/tg/index.php?r=%2Fhealth` and a detailed authenticated one at
-`/api/v1/health`. (The pretty path `/tg/health` only works if the optional nginx rewrite is
-enabled.)
+`/api/v1/health`. The pretty path `/tg/health` works in the Docker image, or on the host after
+the optional nginx rewrite is enabled.
 
 ## Job object
 

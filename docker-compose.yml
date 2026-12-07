@@ -1,0 +1,46 @@
+name: tg-uploader
+
+x-tgapp: &tgapp
+  build:
+    context: .
+    args:
+      YTDLP_VERSION: ${YTDLP_VERSION:-2026.12.06}
+  image: tg-uploader:local
+  environment:
+    TGAPP_RUNTIME: /data
+    # Leave empty to use the owner of ./data. Set these only to override it.
+    PUID: ${PUID:-}
+    PGID: ${PGID:-}
+  volumes:
+    - ./data:/data
+    # Optional read-only media folder for watch/local jobs:
+    # - /path/to/media:/watch:ro
+  init: true
+  restart: unless-stopped
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+
+services:
+  web:
+    <<: *tgapp
+    command: ["web"]
+    ports:
+      - "${TGAPP_PORT:-8080}:80"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS 'http://127.0.0.1/tg/index.php?r=%2Fhealth' >/dev/null
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  worker:
+    <<: *tgapp
+    command: ["worker"]
+    depends_on:
+      web:
+        condition: service_healthy
+    stop_grace_period: 30s

@@ -7,8 +7,9 @@ if (PHP_SAPI !== 'cli') {
 }
 
 /**
- * One-time runtime setup. Creates /home/c4-yt/.tgapp, .env and a generated web password.
- * Safe to run again: an existing .env is never overwritten.
+ * One-time runtime setup. Creates $TGAPP_RUNTIME (default /home/c4-yt/.tgapp),
+ * .env and a generated web password. Safe to run again: an existing .env is
+ * never overwritten.
  */
 
 ini_set('display_errors', '1');
@@ -18,6 +19,11 @@ date_default_timezone_set('UTC');
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: '/home/c4-yt/.tgapp'), '/');
+$appUrl = rtrim((string) (getenv('APP_URL') ?: 'https://yt.c4.lt/tg'), '/');
+$ytdlpBin = (string) (getenv('YTDLP_BIN') ?: '/usr/bin/yt-dlp');
+$ffmpegBin = (string) (getenv('FFMPEG_BIN') ?: '/usr/bin/ffmpeg');
+$ffprobeBin = (string) (getenv('FFPROBE_BIN') ?: '/usr/bin/ffprobe');
+$allowedLocalRoots = (string) (getenv('ALLOWED_LOCAL_ROOTS') ?: '/home/c4-yt');
 foreach (['', '/sessions', '/db', '/logs', '/tmp', '/chunks', '/downloads', '/web-sessions'] as $sub) {
     $dir = $runtime . $sub;
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
@@ -60,7 +66,7 @@ WEB_PASSWORD_HASH={$hash}
 API_TOKEN={$apiToken}
 
 # App URL and runtime paths
-APP_URL=https://yt.c4.lt/tg
+APP_URL={$appUrl}
 TGAPP_RUNTIME={$runtime}
 SESSION_PATH={$runtime}/sessions/bot.madeline
 DB_PATH={$runtime}/db/queue.sqlite
@@ -87,11 +93,11 @@ KEEP_SOURCES=false
 # Sources
 ALLOW_YOUTUBE=true
 ALLOW_PRIVATE_URLS=false
-YTDLP_BIN=/usr/bin/yt-dlp
+YTDLP_BIN={$ytdlpBin}
 YTDLP_COOKIES=
-FFMPEG_BIN=/usr/bin/ffmpeg
-FFPROBE_BIN=/usr/bin/ffprobe
-ALLOWED_LOCAL_ROOTS=/home/c4-yt
+FFMPEG_BIN={$ffmpegBin}
+FFPROBE_BIN={$ffprobeBin}
+ALLOWED_LOCAL_ROOTS={$allowedLocalRoots}
 
 # Housekeeping
 JOB_RETENTION_DAYS=30
@@ -105,7 +111,7 @@ file_put_contents($envFile, $template);
 $secrets = <<<TXT
 TG Uploader generated secrets
 =============================
-Web panel: https://yt.c4.lt/tg/
+Web panel: {$appUrl}/
 Password:  {$password}
 API token: {$apiToken}
 

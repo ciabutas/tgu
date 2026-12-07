@@ -40,6 +40,8 @@ Output:
 | Gitea repository | `http://192.168.0.5:3000/admin/tg-uploader` |
 | Project root | `/home/c4-yt/htdocs/yt.c4.lt/tg` |
 | Runtime root | `/home/c4-yt/.tgapp` (`0700`, outside docroot) |
+| Docker deployment | `Dockerfile`, `docker-compose.yml`, `docker/`, `Makefile`; added 2026-12-06, not started at last check |
+| Docker runtime | `./data` bind-mounted to `/data`; web and worker containers share it |
 | Telegram bot | `@upsme_bot` (public username; token is in runtime `.env`) |
 | Web PHP | PHP 8.3.37 FPM, custom pool `yt.c4.lt` running as `c4-yt` |
 | CLI PHP | PHP 8.4.28 |
@@ -57,6 +59,11 @@ The web/FPM pool runs as **`c4-yt`**, not `www-data`, in this deployment. That i
 project and runtime directories can be group-private. On a rebuild, either keep that pool
 user or grant the web user read access to the project and write access to the runtime
 directories.
+
+In Docker mode there are two containers from the same image: `web` runs nginx + PHP-FPM and
+`worker` runs `bin/daemon.php`. Both mount `./data` at `/data`, and the entrypoint runs the
+app as the owner of that directory (or `PUID`/`PGID` when set). Container paths are injected
+as environment variables, so an existing host `.env` does not need its path values rewritten.
 
 ## 3. Architecture / data flow
 
@@ -265,6 +272,46 @@ curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE?r=%2Fapi%2Fv1%2Fhealth"
 cd /home/c4-yt/htdocs/yt.c4.lt/tg
 php bin/enqueue.php --source /home/c4-yt/test.mp4 --target '<chat_id>' --wait
 ```
+
+### 4.10 Docker deployment
+
+Files added for Docker:
+
+- `Dockerfile` — multi-stage image (`composer:2` vendor stage + `php:8.3-fpm-bookworm` runtime)
+- `docker-compose.yml` — `web` (nginx + PHP-FPM) and `worker` (MadelineProto daemon) services
+- `docker/nginx.conf` — serves the app at `/tg/`, supports pretty and `?r=` routes
+- `docker/php.ini` — container PHP defaults
+- `docker/supervisord.conf` — web container process manager
+- `docker/entrypoint.sh` — runtime dir/setup/bootstrap; worker waits for Telegram credentials
+- `.dockerignore` — excludes secrets/runtime/vendor/docs from build context
+- `Makefile` — common Compose wrappers
+- `data/.gitkeep` — bind-mount target; real runtime files are ignored
+
+Quick start:
+
+```bash
+cd /home/c4-yt/htdocs/yt.c4.lt/tg
+mkdir -p data
+docker compose up -d --build
+cat data/SECRETS.txt
+nano data/.env   # set API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET, APP_URL
+docker compose restart
+docker compose exec -u www-data web php bin/check.php
+```
+
+Docker notes:
+
+- The web container listens on `8080` by default (`TGAPP_PORT` overrides it).
+- `./data` is mounted as `/data` in both containers. The entrypoint runs as the owner of
+  `./data`; if Docker created it as root, run `sudo chown -R "$(id -u):$(id -g)" data`.
+- The image sets container runtime paths via environment variables, so a copied host `.env`
+  keeps working without path edits.
+- The worker waits until Telegram credentials are configured, then starts `bin/daemon.php`.
+- Do not run the host `tgapp` service and the Docker worker at the same time.
+- For watched/local files, mount the host folder into both containers (for example
+  `/srv/media:/watch:ro`) and set `ALLOWED_LOCAL_ROOTS=/data,/watch`, `WATCH_DIRS=/watch`.
+- If this host user cannot access the Docker socket, add them to the `docker` group and
+  re-login, or run Compose with `sudo`.
 
 Then verify:
 

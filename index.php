@@ -16,8 +16,11 @@ try {
     $db = new Database($config->dbPath);
     (new App($config, $db))->run();
 } catch (\Throwable $e) {
+    $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: '/home/c4-yt/.tgapp'), '/');
+    $logDir = rtrim((string) (getenv('LOG_DIR') ?: $runtime . '/logs'), '/');
+    @mkdir($logDir, 0700, true);
     @file_put_contents(
-        '/home/c4-yt/.tgapp/logs/web.log',
+        $logDir . '/web.log',
         '[' . date('c') . '] bootstrap: ' . $e::class . ': ' . $e->getMessage() . "\n",
         FILE_APPEND | LOCK_EX
     );

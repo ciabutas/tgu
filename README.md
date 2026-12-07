@@ -21,29 +21,166 @@ web panel/API.
 - Web panel with password login, CSRF protection, and a live queue.
 - Bearer-token HTTP API for automation.
 - Telegram bot commands for targeting, queueing, status, cancel, and retry.
-- Bot data lives outside the document root in `/home/c4-yt/.tgapp/`, mode `0700`.
+- Docker deployment with separate web and worker containers sharing a `/data` volume.
+- Bot data lives outside the document root in `/home/c4-yt/.tgapp/` (host) or `/data`
+  (Docker), mode `0700`.
 
 ## Requirements
 
-- PHP **8.3+** with `pdo_sqlite`, `sqlite3`, `fileinfo`, `mbstring`, and `curl`.
-  `gmp` is recommended (MadelineProto works without it, but some operations are slower).
-- Composer.
-- `ffmpeg` and `ffprobe` for metadata, thumbnails, remuxing, and transcoding.
-- `yt-dlp` for YouTube support. The installed copy uses a standalone binary at
-  `/home/c4-yt/.tgapp/bin/yt-dlp`; update it with the latest release if YouTube extraction
-  starts failing (distro packages are often too old).
-- A web server serving this directory with PHP-FPM. The current deployment is nginx + PHP 8.3
-  on `https://yt.c4.lt/tg/`.
+Docker is the recommended path. The image includes PHP 8.3, nginx, PHP-FPM, ffmpeg,
+yt-dlp, and all required extensions.
+
+- Docker Engine with the Compose plugin.
 - A Telegram bot token and MTProto API credentials:
   - `API_ID` and `API_HASH` from <https://my.telegram.org/apps>
   - `BOT_TOKEN` from [@BotFather](https://t.me/BotFather)
 - The bot must be a member/admin of each target channel or group. A channel needs "Post
   messages" permission for the bot.
 
+For a non-Docker install you also need PHP **8.3+** with `pdo_sqlite`, `sqlite3`,
+`fileinfo`, `mbstring`, and `curl`; `gmp` is recommended. Composer, `ffmpeg`/`ffprobe`,
+`yt-dlp`, and a web server with PHP-FPM are also required. The current host deployment is
+nginx + PHP 8.3 on <https://yt.c4.lt/tg/>.
+
 `API_ID`/`API_HASH` identify the application (not a phone account). The daemon still
 authenticates only as the bot, so no phone number or user login is needed.
 
-## Quick start
+## Docker quick start (recommended)
+
+```bash
+cd /home/c4-yt/htdocs/yt.c4.lt/tg
+
+# Keep ./data owned by your user. The entrypoint runs the app as that owner.
+mkdir -p data
+
+# Build and start the web and worker containers.
+docker compose up -d --build
+# or: make up
+```
+
+The first start creates `data/.env`, `data/SECRETS.txt`, the SQLite database, and the
+Telegram session directory. Read the generated credentials:
+
+```bash
+cat data/SECRETS.txt
+```
+
+Edit the runtime settings:
+
+```bash
+nano data/.env
+```
+
+Required values are `API_ID`, `API_HASH`, `BOT_TOKEN`, and `ADMIN_IDS`. Set
+`DEFAULT_TARGET` if you do not want to choose a target per job. Set `APP_URL` to the public
+URL when running behind a reverse proxy, for example `https://yt.c4.lt/tg`.
+
+Apply the settings and check the containers:
+
+```bash
+docker compose restart
+docker compose ps
+docker compose exec -u www-data web php bin/check.php
+# or: make restart && make check
+```
+
+Open <http://SERVER-IP:8080/tg/>. The web container listens on host port `8080` by default;
+set `TGAPP_PORT` to change it. The worker container waits until the Telegram credentials
+are present, then starts the MadelineProto daemon.
+
+Logs and common operations:
+
+```bash
+docker compose logs -f --tail=100
+# or: make logs
+# or: make web-logs / make worker-logs
+
+make restart          # restart web + worker after config changes
+make password         # generate and save a new web password
+make shell            # shell inside the web container
+make down             # stop and remove the containers
+```
+
+The `make` targets are convenience wrappers around `docker compose`. `make up` creates
+`./data` and rebuilds before starting.
+
+### Docker data and permissions
+
+The `./data` directory is bind-mounted to `/data` in both containers. The entrypoint uses the
+owner of `./data` as the runtime UID/GID, so a directory created by your normal user stays
+editable without `sudo`. If Docker created `./data` as root, fix it once:
+
+```bash
+sudo chown -R "$(id -u):$(id -g)" data
+docker compose restart
+```
+
+You can also override the runtime UID/GID explicitly:
+
+```bash
+PUID=1000 PGID=1000 docker compose up -d
+```
+
+Do not run the host daemon and the Docker worker against the same bot at the same time. Stop
+the systemd service or the temporary CLI daemon before switching to Docker.
+
+### Docker watched folders
+
+Mount a media directory read-only in `docker-compose.yml`:
+
+```yaml
+    volumes:
+      - ./data:/data
+      - /srv/media:/watch:ro
+```
+
+Then edit `data/.env`:
+
+```dotenv
+ALLOWED_LOCAL_ROOTS=/data,/watch
+WATCH_DIRS=/watch
+WATCH_TARGET=-1001234567890
+```
+
+Restart the containers. Local CLI jobs can also use files under `/watch`.
+
+### Docker behind the existing nginx
+
+Keep the existing TLS-terminating nginx and proxy the `/tg/` prefix to the web container.
+The proxy must preserve the `/tg/` path:
+
+```nginx
+location /tg/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 20m;
+}
+```
+
+Set `APP_URL=https://yt.c4.lt/tg` in `data/.env`, restart, then use
+<https://yt.c4.lt/tg/>. The container's own nginx also accepts direct access on port `8080`.
+
+### Docker migration from the host install
+
+Stop the host daemon first, then copy the runtime data:
+
+```bash
+pkill -f '^php bin/daemon.php$' || true
+sudo systemctl stop tgapp 2>/dev/null || true
+sudo systemctl disable tgapp 2>/dev/null || true
+
+mkdir -p data
+cp -a /home/c4-yt/.tgapp/. data/
+chown -R "$(id -u):$(id -g)" data
+```
+
+Container-specific paths are set by the image, so an existing host `.env` keeps working. Edit
+`data/.env` for `APP_URL`, `ALLOWED_LOCAL_ROOTS`, and `WATCH_DIRS`. The Telegram session can be
+recreated automatically from the bot token; no phone login is involved.
+
+## Host quick start (without Docker)
 
 ```bash
 cd /home/c4-yt/htdocs/yt.c4.lt/tg
@@ -83,8 +220,10 @@ php bin/hash-password.php 'new-password' --write
 
 ## Configuration
 
-All runtime configuration is in `/home/c4-yt/.tgapp/.env` (mode `0600`). The full commented
-template is in [`.env.example`](.env.example).
+All runtime configuration is in `/home/c4-yt/.tgapp/.env` (host) or `data/.env` (Docker),
+mode `0600`. The full commented template is in [`.env.example`](.env.example). The Docker image
+always keeps its internal runtime paths under `/data`, even if a copied host `.env` contains
+host paths.
 
 Important values:
 
@@ -109,8 +248,9 @@ Important values:
 | `WATCH_EXTENSIONS` | Extensions accepted by the watcher (default includes common video/audio/image/archive types) |
 | `MAX_CONCURRENT_JOBS` | Concurrent worker jobs (1 is safest) |
 
-After changing `.env`, restart the daemon. PHP-FPM reads `.env` per web request, so web-side
-settings take effect without a service restart.
+After changing `.env`, restart the daemon/worker (`docker compose restart worker` in Docker).
+PHP-FPM reads `.env` per web request, so web-side settings take effect without a service
+restart.
 
 ### Finding your Telegram user ID
 
@@ -133,10 +273,20 @@ You can also use a numeric ID such as `-1001234567890`. Per-chat targets are sav
 Set one or more directories in `WATCH_DIRS` (inside `ALLOWED_LOCAL_ROOTS`) and restart the
 daemon. New files with an allowed extension are queued once their mtime is older than
 `WATCH_STABLE_SECONDS`, which avoids uploading files that are still being copied. State is kept
-in `/home/c4-yt/.tgapp/watch-state.json`, so files are not queued again after a restart.
+in `/home/c4-yt/.tgapp/watch-state.json` on the host, or `/data/watch-state.json` in Docker.
 
 ```dotenv
+# Host
 WATCH_DIRS=/home/c4-yt/incoming,/home/c4-yt/recordings
+WATCH_TARGET=-1001234567890
+WATCH_STABLE_SECONDS=30
+```
+
+For Docker, mount the media folder into the containers first, then use the container paths:
+
+```dotenv
+ALLOWED_LOCAL_ROOTS=/data,/watch
+WATCH_DIRS=/watch
 WATCH_TARGET=-1001234567890
 WATCH_STABLE_SECONDS=30
 ```
@@ -147,9 +297,9 @@ shown in `.env.example`.
 
 ## Web routes
 
-The site's nginx configuration does not currently rewrite every `/tg/<path>` request to the
-front controller. The app therefore uses a self-contained route parameter so it works with
-the existing server unchanged:
+On the current host nginx, `/tg/<path>` is not rewritten to the front controller, so the app
+uses a self-contained route parameter and works with that server unchanged. The Docker nginx
+config also supports pretty `/tg/login` and `/tg/api/v1/...` routes. Both forms work in Docker:
 
 - Panel: <https://yt.c4.lt/tg/>
 - Login: `https://yt.c4.lt/tg/index.php?r=%2Flogin`
@@ -228,11 +378,11 @@ For video jobs the worker probes the file and decides:
 Transcoding is CPU-heavy and can take a very long time for large files. Keep
 `AUTO_TRANSCODE=false` unless you need it and have the CPU capacity.
 
-## Deployment (systemd)
+## Deployment (systemd, host install)
 
-A unit file is provided at [`deploy/tgapp.service`](deploy/tgapp.service). If you started a
-temporary daemon with `nohup`, stop it first because only one process may hold the
-MadelineProto session:
+For Docker, use the quick start above instead. A unit file for the non-Docker install is
+provided at [`deploy/tgapp.service`](deploy/tgapp.service). If you started a temporary daemon
+with `nohup`, stop it first because only one process may hold the MadelineProto session:
 
 ```bash
 pkill -f '^php bin/daemon.php$' || true
@@ -257,8 +407,8 @@ systemd restarts it. A simple restart policy is already configured.
 
 ## Security notes
 
-- Keep `/home/c4-yt/.tgapp/` outside the document root and mode `0700`; `.env` and
-  `SECRETS.txt` are `0600`.
+- Keep `/home/c4-yt/.tgapp/` (host) or `data/` (Docker) outside the document root and mode
+  `0700`; `.env` and `SECRETS.txt` are `0600`.
 - Only administrators in `ADMIN_IDS` can control the bot. The web panel is password-only and
   uses an HttpOnly/Secure/SameSite session cookie plus CSRF tokens.
 - The API requires `Authorization: Bearer <API_TOKEN>`. Rotate `API_TOKEN` in `.env` to revoke
@@ -268,7 +418,7 @@ systemd restarts it. A simple restart policy is already configured.
 - Local CLI jobs are restricted to `ALLOWED_LOCAL_ROOTS`.
 - Delete `SECRETS.txt` after storing the password/token somewhere safe.
 - The app stores the Telegram `file_id` and technical metadata, not the media itself, but it
-  does temporarily store uploads/downloads under `/home/c4-yt/.tgapp/`.
+  does temporarily store uploads/downloads under `/home/c4-yt/.tgapp/` or Docker's `data/`.
 
 ## Troubleshooting
 
@@ -279,11 +429,32 @@ The nginx install has no front-controller rewrite for `/tg/*`. Use the generated
 **Browser upload returns 413.**
 `WEB_CHUNK_SIZE` must be no larger than the web server's body limit. With nginx's default
 `client_max_body_size 1m`, the default 1 MiB chunk is right at the limit. Either keep the
-default or raise nginx's limit and then increase `WEB_CHUNK_SIZE`.
+default or raise nginx's limit and then increase `WEB_CHUNK_SIZE`. The Docker nginx uses
+`client_max_body_size 20m`, which covers the app's 16 MiB maximum chunk size; any reverse
+proxy in front must allow the same size.
 
 **The daemon is offline in the panel.**
-Start `tgapp`, or run `php bin/daemon.php`. Check `journalctl -u tgapp` and
+Host: start `tgapp`, or run `php bin/daemon.php`. Check `journalctl -u tgapp` and
 `/home/c4-yt/.tgapp/logs/daemon.log`.
+Docker: `docker compose logs -f worker` and `make web-logs`. The worker waits for credentials
+until `data/.env` contains `API_ID`, `API_HASH`, and `BOT_TOKEN`; then restart with
+`docker compose restart worker`.
+
+**Docker: permission denied connecting to the Docker daemon.**
+Add your user to the `docker` group and log in again, or run Compose with `sudo`:
+`sudo usermod -aG docker "$USER"`. Re-login is required for the group change to take effect.
+
+**Docker: data files are root-owned or `data/.env` is not editable.**
+The entrypoint runs as the owner of `./data`. Fix ownership once with
+`sudo chown -R "$(id -u):$(id -g)" data`, then restart. Alternatively set `PUID` and `PGID`.
+
+**Docker: port 8080 is already in use.**
+Set `TGAPP_PORT=8081` (or another free port) in the Compose environment and run
+`docker compose up -d`.
+
+**Docker: the public panel still shows the old host app.**
+Make sure the host nginx proxies the `/tg/` prefix to `http://127.0.0.1:8080` and preserves the
+path, then set `APP_URL=https://yt.c4.lt/tg` in `data/.env` and restart.
 
 **A job fails with "Cannot resolve target".**
 Add the bot to the channel/group as an administrator with post permission, then set the
@@ -298,8 +469,8 @@ MTProto bot accounts are limited to 2 GB per file. Keep `MAX_FILE_BYTES` at or b
 `2147483648`.
 
 **Session is locked.**
-Only one process may use a MadelineProto session. Stop `tgapp` before running `bin/login.php`
-or a second daemon.
+Only one process may use a MadelineProto session. Stop the host `tgapp` service (or the Docker
+worker with `docker compose stop worker`) before running `bin/login.php` or a second daemon.
 
 ## Project layout
 
@@ -318,6 +489,11 @@ src/Web/App.php           Web panel, session auth, web API, v1 API
 bin/                      setup, checks, daemon, login, CLI enqueue
 deploy/                   systemd unit and optional nginx snippet
 docs/                     API reference
+Dockerfile                Multi-stage PHP 8.3 app image
+docker-compose.yml        Web + worker services sharing ./data
+docker/                   nginx, PHP, supervisor, and entrypoint config
+Makefile                  Common Docker commands
+data/                     Docker runtime data (ignored; .gitkeep only)
 ```
 
 ## License

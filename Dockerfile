@@ -1,0 +1,96 @@
+# syntax=docker/dockerfile:1
+
+FROM composer:2 AS vendor
+WORKDIR /app
+COPY composer.json composer.lock ./
+RUN composer install \
+    --no-dev \
+    --no-interaction \
+    --no-progress \
+    --prefer-dist \
+    --optimize-autoloader \
+    --no-scripts
+
+FROM php:8.3-fpm-bookworm
+
+ARG YTDLP_VERSION=2026.12.06
+
+LABEL org.opencontainers.image.title="TG Uploader" \
+      org.opencontainers.image.description="Self-hosted Telegram uploader using MadelineProto" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="http://192.168.0.5:3000/admin/tg-uploader"
+
+# Container-specific paths and binaries. These deliberately take precedence over
+# host paths in an existing /data/.env (phpdotenv is loaded immutably).
+# ALLOWED_LOCAL_ROOTS is intentionally not set here: customize it in /data/.env
+# when mounting watched folders.
+ENV TGAPP_RUNTIME=/data \
+    SESSION_PATH=/data/sessions/bot.madeline \
+    DB_PATH=/data/db/queue.sqlite \
+    LOG_DIR=/data/logs \
+    TMP_DIR=/data/tmp \
+    CHUNK_DIR=/data/chunks \
+    DOWNLOAD_DIR=/data/downloads \
+    WEB_SESSION_DIR=/data/web-sessions \
+    YTDLP_BIN=/usr/local/bin/yt-dlp \
+    FFMPEG_BIN=/usr/bin/ffmpeg \
+    FFPROBE_BIN=/usr/bin/ffprobe
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        ffmpeg \
+        gosu \
+        libgmp-dev \
+        nginx \
+        python3 \
+        sqlite3 \
+        supervisor \
+    && docker-php-ext-install gmp \
+    && rm -rf /var/lib/apt/lists/* \
+    && php -m | grep -qx pdo_sqlite \
+    && php -m | grep -qx sqlite3 \
+    && php -m | grep -qx mbstring \
+    && php -m | grep -qx curl \
+    && php -m | grep -qx gmp
+
+RUN if [ "$YTDLP_VERSION" = "latest" ]; then \
+        url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"; \
+    else \
+        url="https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp"; \
+    fi \
+    && curl -fsSL "$url" -o /usr/local/bin/yt-dlp \
+    && chmod 0755 /usr/local/bin/yt-dlp \
+    && /usr/local/bin/yt-dlp --version
+
+RUN rm -f /etc/nginx/sites-enabled/default \
+    && sed -ri 's/^listen = .*/listen = 127.0.0.1:9000/' /usr/local/etc/php-fpm.d/www.conf \
+    && sed -ri 's/^;?clear_env = .*/clear_env = no/' /usr/local/etc/php-fpm.d/www.conf \
+    && install -d -m 0700 /data
+
+COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY docker/php.ini /usr/local/etc/php/conf.d/99-tgapp.ini
+COPY docker/supervisord.conf /etc/supervisor/conf.d/tgapp-web.conf
+COPY docker/entrypoint.sh /usr/local/bin/tgapp-entrypoint
+RUN chmod 0755 /usr/local/bin/tgapp-entrypoint \
+    && sh -n /usr/local/bin/tgapp-entrypoint \
+    && nginx -t \
+    && php-fpm -t
+
+WORKDIR /var/www/html/tg
+COPY --from=vendor /app/vendor ./vendor
+COPY index.php composer.json composer.lock .env.example ./
+COPY assets ./assets
+COPY bin ./bin
+COPY bot ./bot
+COPY src ./src
+
+RUN chown -R root:root /var/www/html/tg \
+    && find /var/www/html/tg -type d -exec chmod 0755 {} + \
+    && find /var/www/html/tg -type f -exec chmod 0644 {} +
+
+EXPOSE 80
+
+ENTRYPOINT ["/usr/local/bin/tgapp-entrypoint"]
+CMD ["web"]
