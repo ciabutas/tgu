@@ -16,7 +16,7 @@ final class Queue
         'caption', 'parse_mode', 'kind', 'requested_by', 'notice_chat_id', 'notice_message_id',
         'file_path', 'file_name', 'file_size', 'total_bytes', 'mime', 'duration', 'width', 'height',
         'thumb_path', 'bytes_done', 'progress', 'attempts', 'max_attempts', 'available_at',
-        'heartbeat_at', 'error', 'message_id', 'file_id', 'file_unique_id', 'started_at', 'finished_at',
+        'heartbeat_at', 'error', 'note', 'message_id', 'file_id', 'file_unique_id', 'started_at', 'finished_at',
     ];
 
     public function __construct(private readonly Database $db)
@@ -299,7 +299,7 @@ final class Queue
     {
         $now = time();
         $stmt = $this->pdo()->prepare(
-            "UPDATE jobs SET status = 'queued', attempts = 0, progress = 0, bytes_done = 0, error = NULL,
+            "UPDATE jobs SET status = 'queued', attempts = 0, progress = 0, bytes_done = 0, error = NULL, note = NULL,
              available_at = ?, heartbeat_at = NULL, started_at = NULL, finished_at = NULL, updated_at = ?
              WHERE id = ? AND status IN ('failed','canceled')"
         );
@@ -492,6 +492,7 @@ final class Queue
             'attempts' => (int) $job['attempts'],
             'max_attempts' => (int) $job['max_attempts'],
             'error' => $job['error'],
+            'note' => $job['note'] ?? null,
             'message_id' => $job['message_id'] !== null ? (int) $job['message_id'] : null,
             'file_id' => $job['file_id'],
             'file_unique_id' => $job['file_unique_id'],

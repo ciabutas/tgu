@@ -59,6 +59,7 @@ Most endpoints return a job shaped like:
   "attempts": 1,
   "max_attempts": 3,
   "error": null,
+  "note": null,
   "message_id": null,
   "file_id": null,
   "file_unique_id": null,
@@ -75,6 +76,10 @@ Status values: `queued`, `starting`, `downloading`, `probing`, `uploading`, `don
 
 After a successful send, `file_id` and `file_unique_id` contain the Bot API identifiers. Keep
 `file_id` if you want to re-send the same media without uploading it again.
+
+`note` is informational: for example, it explains why a video fell back to a document or that the
+file was remuxed/transcoded for Telegram playback. Requesting `kind: "video"` also allows a
+transcode when the automatic verdict would be a document.
 
 ## Health
 

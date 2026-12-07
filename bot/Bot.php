@@ -633,7 +633,8 @@ final class Bot extends SimpleEventHandler
         Notes:
         • The bot must be a member/admin of the target channel.
         • MTProto bot uploads are capped at 2 GB.
-        • Incompatible codecs are sent as a document unless AUTO_REMUX/AUTO_TRANSCODE is enabled.
+        • Incompatible codecs are remuxed/transcoded for playback (AUTO_REMUX/AUTO_TRANSCODE);
+          with transcoding disabled they are sent as a document.
         TXT;
     }
 

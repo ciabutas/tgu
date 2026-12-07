@@ -239,7 +239,7 @@ Important values:
 | `MAX_FILE_BYTES` | Default `2147483648` (2 GB) |
 | `WEB_CHUNK_SIZE` | Browser upload chunk size; default 1 MiB |
 | `AUTO_REMUX` | Remux compatible codecs into MP4 without re-encoding |
-| `AUTO_TRANSCODE` | Transcode incompatible video to H.264/AAC (slow) |
+| `AUTO_TRANSCODE` | Transcode incompatible video to H.264/AAC (slow; default `true`) |
 | `ALLOW_YOUTUBE` | Enable/disable `yt-dlp` jobs |
 | `ALLOWED_LOCAL_ROOTS` | Directories accepted by CLI/local/watch jobs |
 | `WATCH_DIRS` | Comma/space-separated folders to watch; empty disables the watcher |
@@ -372,11 +372,13 @@ For video jobs the worker probes the file and decides:
 2. If the container is wrong but codecs are compatible, `AUTO_REMUX=true` copies the streams
    into an MP4 (`+faststart`) without re-encoding.
 3. If codecs are incompatible and `AUTO_TRANSCODE=true`, the file is transcoded to H.264/AAC.
-4. Otherwise it falls back to `sendDocument`, unless the job explicitly requests `video`.
+   Choosing `Video` explicitly for a job also allows transcode, even when auto-transcode is off.
+4. Otherwise it falls back to `sendDocument`; the job note explains why.
 5. `gif` uses `sendGif` when the source is compatible; otherwise it degrades to a document.
 
-Transcoding is CPU-heavy and can take a very long time for large files. Keep
-`AUTO_TRANSCODE=false` unless you need it and have the CPU capacity.
+`yt-dlp` prefers H.264/AAC MP4 streams so YouTube jobs normally stream without transcoding.
+Transcoding is CPU-heavy and can take a long time for large files; set
+`AUTO_TRANSCODE=false` if you prefer documents for incompatible codecs.
 
 ## Deployment (systemd, host install)
 

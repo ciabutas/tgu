@@ -267,10 +267,13 @@ final class UploadService
         $duration = $probe['duration'] > 0 ? (int) round((float) $probe['duration']) : null;
         $width = (int) ($probe['width'] ?? 0) ?: null;
         $height = (int) ($probe['height'] ?? 0) ?: null;
-        $kind = (string) ($job['kind'] ?: 'auto');
+        $requestedKind = strtolower((string) ($job['kind'] ?: 'auto'));
+        $kind = $requestedKind;
         if ($kind === 'auto') {
             $kind = ($probe['ok'] && $probe['has_video']) ? 'video' : 'document';
         }
+        $transcodeAllowed = $this->config->autoTranscode || $requestedKind === 'video';
+        $note = null;
 
         $compatible = (bool) ($probe['compatible'] ?? false);
         if ($kind === 'video' && !$compatible && $probe['ok']) {
@@ -283,6 +286,7 @@ final class UploadService
                     $mime = 'video/mp4';
                     $size = (int) filesize($out);
                     $compatible = true;
+                    $note = 'Remuxed to MP4 for Telegram playback';
                     $cleanup[] = $out;
                     $this->queue->update($id, [
                         'file_path' => $path,
@@ -295,7 +299,7 @@ final class UploadService
                     @unlink($out);
                 }
             }
-            if (!$compatible && $this->config->autoTranscode) {
+            if (!$compatible && $transcodeAllowed) {
                 $out = $this->config->tmpDir . '/job-' . $id . '-transcode.mp4';
                 $this->queue->update($id, ['status' => 'probing', 'progress' => 0]);
                 if ($this->probe->transcode($path, $out)) {
@@ -304,6 +308,7 @@ final class UploadService
                     $mime = 'video/mp4';
                     $size = (int) filesize($out);
                     $compatible = true;
+                    $note = 'Transcoded to H.264/AAC for Telegram playback';
                     $cleanup[] = $out;
                     $this->queue->update($id, [
                         'file_path' => $path,
@@ -318,15 +323,21 @@ final class UploadService
             }
             if (!$compatible) {
                 $kind = 'document';
+                $note = 'Sent as document: ' . $probe['reason'];
+                $note .= $transcodeAllowed
+                    ? ' (transcode failed)'
+                    : '. Set AUTO_TRANSCODE=true to convert incompatible videos.';
                 $this->log("job #{$id}: falling back to document ({$probe['reason']})");
             }
         } elseif ($kind === 'video' && !$probe['ok']) {
             $kind = 'document';
+            $note = 'Sent as document: ffprobe could not read this file';
             $this->log("job #{$id}: ffprobe unavailable/failed, sending document");
         }
 
         if ($kind === 'gif' && !$compatible) {
             $kind = 'document';
+            $note ??= 'Sent as document: ' . ($probe['reason'] ?? 'incompatible video');
         }
 
         $thumb = null;
@@ -349,6 +360,7 @@ final class UploadService
             'width' => $width,
             'height' => $height,
             'thumb_path' => $thumb,
+            'note' => $note,
             'progress' => 0,
             'bytes_done' => 0,
         ]);

@@ -51,7 +51,7 @@ Output:
 | Composer | 2.8.10 |
 | Queue at last check | empty (`0` jobs) |
 | Watcher | disabled (`WATCH_DIRS` empty) |
-| Codec defaults | `AUTO_REMUX=true`, `AUTO_TRANSCODE=false` |
+| Codec defaults | `AUTO_REMUX=true`, `AUTO_TRANSCODE=true` |
 | Service | `deploy/tgapp.service`; at last check **not installed** and a temporary `php bin/daemon.php` was running |
 | Health at last check | `php bin/check.php` → `0 failure(s), 0 warning(s)` |
 
@@ -368,7 +368,7 @@ the session, run `bin/login.php` again.
 | `bot/Bot.php` | MadelineProto event handler, admin commands, 2-second queue cron, watcher, heartbeat, pruning |
 | `bot/UploadService.php` | Job processing: target resolution, Telegram re-send, source processing, probe/remux/transcode, upload |
 | `src/Config.php` | `.env` loading, runtime paths, validation helpers, watcher settings |
-| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migration v1 |
+| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v2 |
 | `src/Queue.php` | Job/upload queue, claim transaction, retry/cancel, stats, public job shape |
 | `src/SourceResolver.php` | Resolves local, web, URL, YouTube, and Telegram sources |
 | `src/MediaProbe.php` | ffprobe metadata, compatibility rules, thumbnail, remux, transcode, MIME detection |
@@ -400,7 +400,7 @@ the session, run `bin/login.php` again.
 | `MAX_CONCURRENT_JOBS` | `1` is safest; capped at 4 |
 | `MAX_QUEUE` | `500`; full queue returns HTTP 429 |
 | `AUTO_REMUX` | `true`; cheap stream copy into MP4 |
-| `AUTO_TRANSCODE` | `false`; expensive H.264/AAC transcode |
+| `AUTO_TRANSCODE` | `true`; H.264/AAC transcode keeps incompatible video playable (CPU-heavy) |
 | `SPLIT_LARGE` | `false`; **currently not implemented** |
 | `KEEP_SOURCES` | `false`; if false, downloaded/web temp files are deleted after job completion |
 | `ALLOW_YOUTUBE` | `true` |
@@ -419,13 +419,13 @@ the session, run `bin/login.php` again.
 After changing `.env`, restart the daemon. PHP-FPM reads `.env` per request, so web-side
 settings usually take effect without an FPM restart.
 
-## 8. Database schema (v1)
+## 8. Database schema (v2)
 
 SQLite file: `/home/c4-yt/.tgapp/db/queue.sqlite`
 
 | Table | Purpose |
 | --- | --- |
-| `jobs` | one upload job; status, source, target, progress, file metadata, `file_id`, retry state |
+| `jobs` | one upload job; status, source, target, progress, file metadata, `file_id`, retry state, informational `note` (codec/remux/transcode fallback reason) |
 | `chat_settings` | per-chat default target set by `/target` |
 | `uploads` | in-progress browser/API chunk upload sessions |
 | `login_attempts` | web login rate limiting by IP |
@@ -439,8 +439,8 @@ with `failed` or `canceled` as terminal outcomes.
 `Queue::claim()` uses `BEGIN IMMEDIATE` and updates the row only if it is still `queued`, so
 multiple web requests are safe, but only one daemon should run.
 
-There is only one migration version (`PRAGMA user_version = 1`). If you add columns/tables,
-add a new migration step instead of editing the initial schema only.
+Schema versions: v1 is the initial schema; v2 adds `jobs.note` (`PRAGMA user_version = 2`).
+If you add columns/tables, add a new migration step instead of editing the initial schema only.
 
 Useful inspection commands:
 
@@ -594,7 +594,7 @@ Keep these when rebuilding or refactoring:
 | `No target configured` | `DEFAULT_TARGET` empty and no `/target` | Set `DEFAULT_TARGET` or `/target @channel` |
 | `Cannot resolve target` | bot not admin/member, wrong ID, or private invite link | Add bot as admin with post permission; prefer numeric `-100...` |
 | `MEDIA_INVALID` on re-send | expired `file_reference` or high-level `BotApiFileId` path | Keep `inputDocument` path; re-fetch/forward the media again |
-| Video arrives as a document | codec/container not Telegram-compatible | Enable `AUTO_REMUX=true`; use H.264/AAC MP4; transcode only if needed |
+| Video arrives as a document | codec/container not Telegram-compatible (often AV1/VP9/Opus from YouTube) | Keep `AUTO_REMUX=true` and `AUTO_TRANSCODE=true`; `yt-dlp` now prefers H.264/AAC; the job `note`/panel explains the fallback |
 | YouTube fails | outdated `yt-dlp`, missing cookies, region/age restriction | Update standalone `yt-dlp`; set `YTDLP_COOKIES` |
 | Daemon offline in panel | service stopped, session lock, or stale heartbeat | `systemctl status tgapp`; check logs; ensure no second daemon |
 | `database is locked` | multiple daemons or NFS/unsafe storage | Run one daemon; keep SQLite on local disk |

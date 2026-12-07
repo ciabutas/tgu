@@ -168,7 +168,7 @@ final class Config
             watchRecursive: self::boolEnv('WATCH_RECURSIVE', false),
             watchExtensions: $watchExtensions,
             autoRemux: self::boolEnv('AUTO_REMUX', true),
-            autoTranscode: self::boolEnv('AUTO_TRANSCODE', false),
+            autoTranscode: self::boolEnv('AUTO_TRANSCODE', true),
             splitLarge: self::boolEnv('SPLIT_LARGE', false),
             keepSources: self::boolEnv('KEEP_SOURCES', false),
             allowYoutube: self::boolEnv('ALLOW_YOUTUBE', true),

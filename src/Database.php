@@ -35,10 +35,11 @@ final class Database
     private function migrate(): void
     {
         $version = (int) $this->pdo->query('PRAGMA user_version')->fetchColumn();
-        if ($version >= 1) {
+        if ($version >= 2) {
             return;
         }
 
+        if ($version < 1) {
         $this->pdo->exec(<<<'SQL'
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,7 +118,21 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 SQL);
+        }
 
-        $this->pdo->exec('PRAGMA user_version = 1');
+        if ($version < 2) {
+            $hasNote = false;
+            foreach ($this->pdo->query('PRAGMA table_info(jobs)')->fetchAll() as $column) {
+                if (($column['name'] ?? '') === 'note') {
+                    $hasNote = true;
+                    break;
+                }
+            }
+            if (!$hasNote) {
+                $this->pdo->exec('ALTER TABLE jobs ADD COLUMN note TEXT');
+            }
+        }
+
+        $this->pdo->exec('PRAGMA user_version = 2');
     }
 }

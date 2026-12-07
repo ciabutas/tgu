@@ -159,7 +159,9 @@ final class SourceResolver
             '--progress',
             '--no-simulate',
             '--merge-output-format', 'mp4',
-            '-f', 'bv*+ba/b',
+            // Prefer H.264/AAC so Telegram can stream the result without a
+            // slow transcode. Fall back to whatever is available.
+            '-f', 'bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[ext=mp4]/bv*+ba/b',
             '--max-filesize', $maxMb . 'M',
             '--socket-timeout', '30',
             '--retries', '3',

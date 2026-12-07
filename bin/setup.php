@@ -84,9 +84,10 @@ DOWNLOAD_PARALLEL_CHUNKS=4
 MAX_CONCURRENT_JOBS=1
 MAX_QUEUE=500
 
-# Codec handling. Remux is cheap; transcode can be very slow.
+# Codec handling. Remux is cheap; transcode can be very slow but keeps
+# incompatible videos playable in Telegram instead of sending documents.
 AUTO_REMUX=true
-AUTO_TRANSCODE=false
+AUTO_TRANSCODE=true
 SPLIT_LARGE=false
 KEEP_SOURCES=false
 

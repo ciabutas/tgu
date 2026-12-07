@@ -170,6 +170,14 @@
       } else {
         resultTd.textContent = job.finished_at ? timeAgo(job.finished_at) : '';
       }
+      if (job.note) {
+        const note = document.createElement('div');
+        note.className = 'muted';
+        note.style.marginTop = '0.15rem';
+        note.textContent = job.note;
+        note.title = job.note;
+        resultTd.appendChild(note);
+      }
       tr.appendChild(resultTd);
 
       const actionsTd = document.createElement('td');
