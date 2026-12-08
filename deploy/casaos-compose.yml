@@ -62,10 +62,6 @@ services:
         - container: /data
           description:
             en_us: Persistent runtime data (.env, session, SQLite DB, logs, uploads).
-    devices: []
-    cap_add: []
-    network_mode: bridge
-    privileged: false
   worker:
     cpu_shares: 90
     command:
@@ -110,11 +106,6 @@ services:
         - container: /data
           description:
             en_us: Shared persistent runtime data (same as web).
-    ports: []
-    devices: []
-    cap_add: []
-    network_mode: bridge
-    privileged: false
 x-casaos:
   architectures:
     - amd64

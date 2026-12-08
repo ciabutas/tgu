@@ -47,9 +47,12 @@ try {
     $files->setAllowAutomaticUpload(false);
     $files->setResumeInterruptedCalls(true);
 
+    $logFile = $config->logDir . '/MadelineProto.log';
     $settings->getLogger()
+        ->setType(Logger::FILE_LOGGER)
+        ->setExtra($logFile)
         ->setLevel($config->debug ? Logger::VERBOSE : Logger::NOTICE)
-        ->setExtra($config->logDir . '/MadelineProto.log');
+        ->setMaxSize(50 * 1024 * 1024);
 
     $line = '[' . date('c') . "] daemon starting (pid " . getmypid() . ")\n";
     @file_put_contents($config->logDir . '/daemon.log', $line, FILE_APPEND | LOCK_EX);
@@ -59,7 +62,9 @@ try {
 } catch (\Throwable $e) {
     $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: \TgApp\Config::homeDir() . '/.tgapp'), '/');
     $logDir = rtrim((string) (getenv('LOG_DIR') ?: $runtime . '/logs'), '/');
-    @mkdir($logDir, 0700, true);
+    if (!is_dir($logDir)) {
+        @mkdir($logDir, 0700, true);
+    }
     $message = '[' . date('c') . '] daemon fatal: ' . $e::class . ': ' . $e->getMessage() . "\n";
     @file_put_contents($logDir . '/daemon.log', $message, FILE_APPEND | LOCK_EX);
     fwrite(STDERR, $message);
