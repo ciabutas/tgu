@@ -11,6 +11,7 @@ date_default_timezone_set('UTC');
 require __DIR__ . '/vendor/autoload.php';
 
 try {
+    Config::resetInstance();
     $config = Config::instance();
     ini_set('error_log', $config->logDir . '/web.log');
     $db = new Database($config->dbPath);

@@ -92,9 +92,10 @@ docker compose exec -u www-data web php bin/check.php
 # or: make restart && make check
 ```
 
-Open <http://SERVER-IP:8080/tg/>. The web container listens on host port `8080` by default;
-set `TGAPP_PORT` to change it. The worker container waits until the Telegram credentials
-are present, then starts the MadelineProto daemon.
+Open <http://SERVER-IP:8080/tg/> (or the CasaOS port) and complete the **Setup** page in the
+web UI. It asks for `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`, and optional targets, then
+saves them to `.env` for you. The worker waits until the credentials are present, then starts
+the MadelineProto daemon automatically (no manual restart needed).
 
 Logs and common operations:
 
@@ -139,15 +140,21 @@ GitHub Actions workflow. No local build is required.
 
 1. In CasaOS open **App Store → Custom Install → Import Docker Compose** and paste
    [`deploy/casaos-compose.yml`](deploy/casaos-compose.yml).
-2. Set `WEB_PASSWORD` in the app's environment, or leave it empty and read the generated
-   password from `/DATA/AppData/tg-uploader/data/SECRETS.txt`.
-3. Start the app, then edit `/DATA/AppData/tg-uploader/data/.env` with `API_ID`, `API_HASH`,
-   `BOT_TOKEN`, `ADMIN_IDS`, and optionally `DEFAULT_TARGET` / `TARGET_CHANNELS`.
-4. Restart the app. The web panel is on port `8035` at `/tg/`; the worker starts as soon as
-   the credentials are present.
+2. (Recommended) Set `WEB_PASSWORD` in the app's environment variables.
+3. Start/install the app.
+4. Open `http://<casaos-ip>:8035/tg/` and sign in (use the password you set, or the generated one
+   from `/DATA/AppData/tg-uploader/data/SECRETS.txt`).
+5. The web UI will open the **Setup** wizard. Enter:
+   - `API_ID` and `API_HASH` from <https://my.telegram.org/apps>
+   - `BOT_TOKEN` from @BotFather
+   - `ADMIN_IDS` (your Telegram numeric user ID; send `/id` to the bot after it starts)
+   - optional `DEFAULT_TARGET` / `TARGET_CHANNELS` (channel `@username` or `-100...` ID)
+6. Click **Save setup**. The worker picks up the credentials automatically; the daemon should go
+   online within ~10 seconds.
 
-The template uses the same `/DATA/AppData/tg-uploader/data` volume for both containers. Do not
-run the host daemon or another worker with the same bot token/session at the same time.
+You do not need to edit `.env` by hand. The template uses the same `/DATA/AppData/tg-uploader/data`
+volume for both containers. Do not run the host daemon or another worker with the same bot
+token/session at the same time.
 
 ### Docker watched folders
 

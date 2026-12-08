@@ -203,6 +203,12 @@ final class Config
         return self::$instance ??= self::load();
     }
 
+    /** Reset cached config so the next instance() reloads from env/files. */
+    public static function resetInstance(): void
+    {
+        self::$instance = null;
+    }
+
     public function requireTelegram(): void
     {
         $missing = [];

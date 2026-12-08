@@ -124,10 +124,9 @@ x-casaos:
   description:
     en_us: Self-hosted Telegram uploader powered by MadelineProto. Upload files up
       to 2 GB through a bot, with a web panel, queue, multi-channel targets, and
-      yt-dlp/URL support. After first start edit
-      /DATA/AppData/tg-uploader/data/.env with
-      BOT_TOKEN/API_ID/API_HASH/ADMIN_IDS, then restart. Stop any host daemon
-      using the same bot token before starting the worker.
+      yt-dlp/URL support. After install open the web panel and complete the Setup
+      wizard (API_ID/API_HASH/BOT_TOKEN/ADMIN_IDS). No manual .env editing needed.
+      Stop any host daemon using the same bot token before starting the worker.
   developer: tg-uploader
   hostname: ""
   icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png

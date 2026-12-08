@@ -16,7 +16,7 @@ final class App
     private MediaProbe $probe;
     private string $route = '/';
 
-    public function __construct(private readonly Config $config, Database $db)
+    public function __construct(private Config $config, Database $db)
     {
         $this->pdo = $db->pdo();
         $this->queue = new Queue($db);
@@ -74,8 +74,17 @@ final class App
 
             $this->startSession();
 
+            if ($path === '/setup') {
+                $this->handleSetup($method);
+                return;
+            }
+
             if ($path === '/') {
                 if ($this->isAuthed()) {
+                    if (!$this->telegramConfigured()) {
+                        header('Location: ' . $this->url('/setup'), true, 303);
+                        exit;
+                    }
                     $this->renderDashboard();
                 } else {
                     $this->renderLogin();
@@ -617,7 +626,7 @@ final class App
     {
         $this->requireCsrf();
         if ($this->config->webPassword === '' && $this->config->webPasswordHash === '') {
-            $this->renderLogin('Set WEB_PASSWORD (or WEB_PASSWORD_HASH) in the environment or .env.', 503);
+            $this->renderLogin('No web password is configured yet. Use the setup page to create one.', 503);
             return;
         }
         $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
@@ -795,13 +804,362 @@ final class App
         header("Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
     }
 
+    private function telegramConfigured(): bool
+    {
+        return $this->config->apiId > 0 && $this->config->apiHash !== '' && $this->config->botToken !== '';
+    }
+
+    private function webPasswordConfigured(): bool
+    {
+        return $this->config->webPassword !== '' || $this->config->webPasswordHash !== '';
+    }
+
+    private function setupAccessAllowed(): bool
+    {
+        // Initial install: no web password configured yet, so allow first-run setup.
+        if (!$this->webPasswordConfigured()) {
+            return true;
+        }
+        // Otherwise setup edits require an authenticated session.
+        return $this->isAuthed();
+    }
+
+    private function handleSetup(string $method): void
+    {
+        if (!$this->setupAccessAllowed()) {
+            if ($method === 'GET') {
+                $this->renderLogin('Sign in to continue setup.');
+            }
+            Util::json(['error' => 'unauthorized'], 401);
+        }
+
+        if ($method === 'POST') {
+            $this->requireCsrf();
+            $this->saveSetup();
+            return;
+        }
+
+        $this->renderSetup();
+    }
+
+    /** @return array<string,string> */
+    private function readEnvMap(): array
+    {
+        $path = $this->config->runtimeDir . '/.env';
+        $map = [];
+        if (!is_file($path)) {
+            return $map;
+        }
+        $lines = file($path, FILE_IGNORE_NEW_LINES);
+        if ($lines === false) {
+            return $map;
+        }
+        foreach ($lines as $line) {
+            if (!preg_match('/^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*)\s*$/', $line, $m)) {
+                continue;
+            }
+            $value = $m[2];
+            if ($value !== '' && $value[0] === '"' && str_ends_with($value, '"')) {
+                $value = stripcslashes(substr($value, 1, -1));
+            } elseif ($value !== '' && $value[0] === "'" && str_ends_with($value, "'")) {
+                $value = substr($value, 1, -1);
+            }
+            $map[$m[1]] = $value;
+        }
+        return $map;
+    }
+
+    private function writeEnvValues(array $values): void
+    {
+        $path = $this->config->runtimeDir . '/.env';
+        $lines = is_file($path) ? (file($path, FILE_IGNORE_NEW_LINES) ?: []) : [];
+        $seen = [];
+        $out = [];
+        foreach ($lines as $line) {
+            if (preg_match('/^\s*([A-Z][A-Z0-9_]*)\s*=/', $line, $m) && array_key_exists($m[1], $values)) {
+                $key = $m[1];
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $out[] = $key . '=' . $this->envEncode($values[$key]);
+                $seen[$key] = true;
+                continue;
+            }
+            $out[] = $line;
+        }
+        foreach ($values as $key => $value) {
+            if (!isset($seen[$key])) {
+                $out[] = $key . '=' . $this->envEncode($value);
+            }
+        }
+        $content = rtrim(implode("\n", $out)) . "\n";
+        $tmp = $path . '.tmp';
+        if (file_put_contents($tmp, $content, LOCK_EX) === false) {
+            throw new \RuntimeException('Could not write ' . $tmp);
+        }
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $path)) {
+            @unlink($tmp);
+            throw new \RuntimeException('Could not replace ' . $path);
+        }
+        @chmod($path, 0600);
+    }
+
+    private function envEncode(string $value): string
+    {
+        if ($value === '') {
+            return '';
+        }
+        if (preg_match('/^[A-Za-z0-9._:\/@,+=-]+$/', $value)) {
+            return $value;
+        }
+        return '"' . str_replace(['\\', '"', '$', "\n", "\r"], ['\\\\', '\\"', '\\$', '\\n', '\\r'], $value) . '"';
+    }
+
+    private function saveSetup(): void
+    {
+        $env = $this->readEnvMap();
+        $apiId = trim((string) ($_POST['api_id'] ?? ''));
+        $apiHash = trim((string) ($_POST['api_hash'] ?? ''));
+        $botToken = trim((string) ($_POST['bot_token'] ?? ''));
+        $adminIds = trim((string) ($_POST['admin_ids'] ?? ''));
+        $defaultTarget = trim((string) ($_POST['default_target'] ?? ''));
+        $targetChannels = trim((string) ($_POST['target_channels'] ?? ''));
+        $webPassword = (string) ($_POST['web_password'] ?? '');
+
+        $errors = [];
+        if ($apiId === '' || !preg_match('/^\d+$/', $apiId) || (int) $apiId <= 0) {
+            $errors[] = 'API_ID must be a positive number.';
+        }
+        if ($apiHash === '' || !preg_match('/^[a-f0-9]{16,64}$/i', $apiHash)) {
+            $errors[] = 'API_HASH looks invalid (expected the hex value from my.telegram.org).';
+        }
+        if ($botToken === '' || !preg_match('/^\d+:[A-Za-z0-9_-]+$/', $botToken)) {
+            $errors[] = 'BOT_TOKEN looks invalid (expected format 123456:ABC...).';
+        }
+        if ($adminIds !== '' && !preg_match('/^-?\d+(\s*,\s*-?\d+)*$/', $adminIds)) {
+            $errors[] = 'ADMIN_IDS must be numeric Telegram user IDs, comma separated.';
+        }
+        if ($defaultTarget !== '' && strlen($defaultTarget) > 256) {
+            $errors[] = 'DEFAULT_TARGET is too long.';
+        }
+        if ($targetChannels !== '' && strlen($targetChannels) > 2000) {
+            $errors[] = 'TARGET_CHANNELS is too long.';
+        }
+
+        $passwordEnvSet = trim((string) (getenv('WEB_PASSWORD') ?: ($_ENV['WEB_PASSWORD'] ?? $_SERVER['WEB_PASSWORD'] ?? ''))) !== '';
+        $needsPassword = !$this->webPasswordConfigured();
+        if ($needsPassword && !$passwordEnvSet) {
+            if (strlen($webPassword) < 8) {
+                $errors[] = 'Set a web panel password (at least 8 characters).';
+            }
+        }
+
+        if ($errors !== []) {
+            $this->renderSetup($errors, [
+                'api_id' => $apiId,
+                'api_hash' => $apiHash,
+                'bot_token' => $botToken,
+                'admin_ids' => $adminIds,
+                'default_target' => $defaultTarget,
+                'target_channels' => $targetChannels,
+            ], 422);
+        }
+
+        $values = [
+            'API_ID' => $apiId,
+            'API_HASH' => $apiHash,
+            'BOT_TOKEN' => $botToken,
+            'ADMIN_IDS' => $adminIds,
+            'DEFAULT_TARGET' => $defaultTarget,
+            'TARGET_CHANNELS' => $targetChannels,
+        ];
+
+        if ($needsPassword && !$passwordEnvSet && $webPassword !== '') {
+            $values['WEB_PASSWORD_HASH'] = password_hash($webPassword, PASSWORD_DEFAULT);
+            if (!isset($env['WEB_PASSWORD'])) {
+                $values['WEB_PASSWORD'] = '';
+            }
+        }
+
+        $this->writeEnvValues($values);
+
+        foreach ($values as $key => $value) {
+            $_ENV[$key] = $value;
+            $_SERVER[$key] = $value;
+            putenv($key . '=' . $value);
+        }
+        Config::resetInstance();
+        $this->config = Config::instance();
+
+        // First-run convenience: if we just set a password and user is not logged in,
+        // sign them in so they land in the app.
+        if ($needsPassword && !$passwordEnvSet && $webPassword !== '' && !$this->isAuthed()) {
+            session_regenerate_id(true);
+            $_SESSION['auth'] = true;
+            $_SESSION['auth_time'] = time();
+            $_SESSION['ua_hash'] = $this->uaHash();
+            $_SESSION['csrf'] = Util::randomToken(24);
+        }
+
+        $this->renderSetup([], [], 200, true);
+    }
+
+    private function renderSetup(array $errors = [], array $values = [], int $status = 200, bool $saved = false): void
+    {
+        http_response_code($status);
+        $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
+        $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
+        $setupUrl = htmlspecialchars($this->url('/setup'), ENT_QUOTES);
+        $dashboardUrl = htmlspecialchars($this->url('/'), ENT_QUOTES);
+        $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
+        $env = $this->readEnvMap();
+
+        $current = function (string $key, string $default = '') use ($values, $env): string {
+            if (array_key_exists($key, $values)) {
+                return (string) $values[$key];
+            }
+            return (string) ($env[$key] ?? $default);
+        };
+
+        $apiId = Util::e($current('api_id', (string) ($env['API_ID'] ?? ($this->config->apiId > 0 ? $this->config->apiId : ''))));
+        $apiHash = Util::e($current('api_hash', (string) ($env['API_HASH'] ?? '')));
+        $botToken = Util::e($current('bot_token', (string) ($env['BOT_TOKEN'] ?? '')));
+        $adminIds = Util::e($current('admin_ids', (string) ($env['ADMIN_IDS'] ?? implode(',', $this->config->adminIds))));
+        $defaultTarget = Util::e($current('default_target', (string) ($env['DEFAULT_TARGET'] ?? $this->config->defaultTarget)));
+        $targetChannels = Util::e($current('target_channels', (string) ($env['TARGET_CHANNELS'] ?? implode(',', $this->config->targetChannels))));
+
+        $passwordEnvSet = trim((string) (getenv('WEB_PASSWORD') ?: ($_ENV['WEB_PASSWORD'] ?? $_SERVER['WEB_PASSWORD'] ?? ''))) !== '';
+        $needsPassword = !$this->webPasswordConfigured() && !$passwordEnvSet;
+        $passwordBlock = '';
+        if ($needsPassword) {
+            $passwordBlock = <<<HTML
+  <label>Web panel password
+    <input type="password" name="web_password" minlength="8" autocomplete="new-password" required>
+  </label>
+  <p class="muted">This password is used for the web panel login. You can also set <code>WEB_PASSWORD</code> as a Docker/CasaOS variable.</p>
+HTML;
+        } elseif ($passwordEnvSet) {
+            $passwordBlock = '<p class="muted">Web password is managed by the <code>WEB_PASSWORD</code> environment variable.</p>';
+        } else {
+            $passwordBlock = '<p class="muted">Web password is already configured. To change it, use <code>WEB_PASSWORD</code> or <code>bin/hash-password.php</code>.</p>';
+        }
+
+        $errorHtml = '';
+        if ($errors !== []) {
+            $items = '';
+            foreach ($errors as $err) {
+                $items .= '<li>' . Util::e($err) . '</li>';
+            }
+            $errorHtml = '<div class="error"><strong>Please fix:</strong><ul>' . $items . '</ul></div>';
+        }
+
+        $savedHtml = '';
+        if ($saved) {
+            $savedHtml = '<p class="notice"><strong>Saved.</strong> Settings were written to <code>' . Util::e($this->config->runtimeDir . '/.env') . '</code>. The worker checks credentials automatically and should go online within about 10 seconds. If it does not, restart the worker/container and check logs.</p>';
+        }
+
+        $telegramState = $this->telegramConfigured()
+            ? '<span class="pill pill-ok">Telegram configured</span>'
+            : '<span class="pill pill-bad">Telegram setup required</span>';
+
+        $authActions = '';
+        if ($this->isAuthed()) {
+            $authActions = <<<HTML
+    <form method="post" action="{$logoutUrl}">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <button type="submit" class="ghost">Log out</button>
+    </form>
+HTML;
+        }
+
+        header('Content-Type: text/html; charset=utf-8');
+        echo <<<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TG Uploader · Setup</title>
+<link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="login-page">
+<main class="login-card setup-card">
+  <div class="setup-head">
+    <div>
+      <h1>TG Uploader setup</h1>
+      <p class="muted">Enter the Telegram values once. No manual <code>.env</code> editing needed.</p>
+    </div>
+    {$telegramState}
+  </div>
+
+  {$savedHtml}
+  {$errorHtml}
+
+  <form method="post" action="{$setupUrl}" autocomplete="off">
+    <input type="hidden" name="_csrf" value="{$csrf}">
+
+    <h2>1. Telegram app</h2>
+    <p class="muted">Create an app at <a href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">my.telegram.org/apps</a> and copy the values.</p>
+    <label>API_ID
+      <input type="text" name="api_id" inputmode="numeric" pattern="[0-9]+" required value="{$apiId}" placeholder="12345678">
+    </label>
+    <label>API_HASH
+      <input type="text" name="api_hash" required value="{$apiHash}" placeholder="0123456789abcdef0123456789abcdef">
+    </label>
+
+    <h2>2. Bot</h2>
+    <p class="muted">Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> and copy its token. Add the bot to your target channel as admin.</p>
+    <label>BOT_TOKEN
+      <input type="text" name="bot_token" required value="{$botToken}" placeholder="123456789:ABCdef...">
+    </label>
+
+    <h2>3. Access</h2>
+    <p class="muted">Your Telegram numeric user ID. Send <code>/id</code> to the bot after it starts, or use @userinfobot. Use user IDs, not @usernames.</p>
+    <label>ADMIN_IDS
+      <input type="text" name="admin_ids" value="{$adminIds}" placeholder="123456789,987654321">
+    </label>
+    <label>DEFAULT_TARGET (optional)
+      <input type="text" name="default_target" value="{$defaultTarget}" placeholder="@mychannel or -1001234567890">
+    </label>
+    <label>TARGET_CHANNELS (optional)
+      <input type="text" name="target_channels" value="{$targetChannels}" placeholder="-1001234567890,-1009876543210">
+    </label>
+
+    <h2>4. Web panel password</h2>
+    {$passwordBlock}
+
+    <div class="row">
+      <button type="submit">Save setup</button>
+      <a class="button ghost" href="{$dashboardUrl}">Open dashboard</a>
+    </div>
+  </form>
+
+  <div class="setup-actions">
+    {$authActions}
+  </div>
+</main>
+</body>
+</html>
+HTML;
+        exit;
+    }
+
     private function renderLogin(?string $error = null, int $status = 200): void
     {
         http_response_code($status);
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $loginUrl = htmlspecialchars($this->url('/login'), ENT_QUOTES);
+        $setupUrl = htmlspecialchars($this->url('/setup'), ENT_QUOTES);
         $errorHtml = $error !== null ? '<p class="error">' . Util::e($error) . '</p>' : '';
+        $setupHtml = '';
+        if (!$this->webPasswordConfigured()) {
+            $setupHtml = '<p class="muted"><a href="' . $setupUrl . '">First install? Open setup</a> to set a password and Telegram credentials.</p>';
+        } elseif (!$this->telegramConfigured()) {
+            $setupHtml = '<p class="muted">Telegram is not configured yet. Sign in, then complete <a href="' . $setupUrl . '">setup</a>.</p>';
+        }
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -818,6 +1176,7 @@ final class App
   <h1>TG Uploader</h1>
   <p class="muted">Sign in to manage large Telegram uploads.</p>
   {$errorHtml}
+  {$setupHtml}
   <form method="post" action="{$loginUrl}" autocomplete="current-password">
     <input type="hidden" name="_csrf" value="{$csrf}">
     <label>Password
@@ -837,6 +1196,7 @@ HTML;
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
+        $setupUrl = htmlspecialchars($this->url('/setup'), ENT_QUOTES);
         $defaultTarget = htmlspecialchars($this->config->defaultTarget, ENT_QUOTES);
         $maxBytes = $this->config->maxFileBytes;
         $chunkSize = $this->config->chunkSize;
@@ -864,6 +1224,7 @@ HTML;
   </div>
   <div class="topbar-right">
     <span id="daemonStatus" class="pill pill-muted">checking daemon…</span>
+    <a class="button ghost" href="{$setupUrl}">Setup</a>
     <form method="post" action="{$logoutUrl}">
       <input type="hidden" name="_csrf" value="{$csrf}">
       <button type="submit" class="ghost">Log out</button>
