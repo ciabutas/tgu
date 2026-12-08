@@ -805,6 +805,7 @@ final class App
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Login</title>
 <link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
 <body class="login-page">
 <main class="login-card">
@@ -842,6 +843,7 @@ HTML;
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader</title>
 <link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
 <body
  data-base="{$base}"
