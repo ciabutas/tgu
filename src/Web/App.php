@@ -616,8 +616,8 @@ final class App
     private function login(): void
     {
         $this->requireCsrf();
-        if ($this->config->webPasswordHash === '') {
-            $this->renderLogin('WEB_PASSWORD_HASH is not configured in .env. Run bin/hash-password.php.', 503);
+        if ($this->config->webPassword === '' && $this->config->webPasswordHash === '') {
+            $this->renderLogin('Set WEB_PASSWORD (or WEB_PASSWORD_HASH) in the environment or .env.', 503);
             return;
         }
         $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
@@ -627,7 +627,13 @@ final class App
             return;
         }
         $password = (string) ($_POST['password'] ?? '');
-        if ($password !== '' && password_verify($password, $this->config->webPasswordHash)) {
+        $valid = false;
+        if ($password !== '') {
+            $valid = $this->config->webPassword !== ''
+                ? hash_equals($this->config->webPassword, $password)
+                : password_verify($password, $this->config->webPasswordHash);
+        }
+        if ($valid) {
             session_regenerate_id(true);
             $_SESSION['auth'] = true;
             $_SESSION['auth_time'] = time();

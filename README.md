@@ -23,7 +23,7 @@ web panel/API.
 - Bearer-token HTTP API for automation.
 - Telegram bot commands for targeting, queueing, status, cancel, and retry.
 - Docker deployment with separate web and worker containers sharing a `/data` volume.
-- Bot data lives outside the document root in `/home/c4-yt/.tgapp/` (host) or `/data`
+- Bot data lives outside the document root in `/home/tgapp/.tgapp/` (host) or `/data`
   (Docker), mode `0700`.
 
 ## Requirements
@@ -41,7 +41,7 @@ yt-dlp, and all required extensions.
 For a non-Docker install you also need PHP **8.3+** with `pdo_sqlite`, `sqlite3`,
 `fileinfo`, `mbstring`, and `curl`; `gmp` is recommended. Composer, `ffmpeg`/`ffprobe`,
 `yt-dlp`, and a web server with PHP-FPM are also required. The current host deployment is
-nginx + PHP 8.3 on <https://yt.c4.lt/tg/>.
+nginx + PHP 8.3 on <https://tg.example.com/tg/>.
 
 `API_ID`/`API_HASH` identify the application (not a phone account). The daemon still
 authenticates only as the bot, so no phone number or user login is needed.
@@ -49,10 +49,14 @@ authenticates only as the bot, so no phone number or user login is needed.
 ## Docker quick start (recommended)
 
 ```bash
-cd /home/c4-yt/htdocs/yt.c4.lt/tg
+cd /opt/tg-uploader
 
 # Keep ./data owned by your user. The entrypoint runs the app as that owner.
 mkdir -p data
+
+# Choose the web panel password (do not commit it). This can also be set in
+# data/.env later; the Docker variable takes precedence over WEB_PASSWORD_HASH.
+export WEB_PASSWORD='choose-a-strong-password'
 
 # Build and start the web and worker containers.
 docker compose up -d --build
@@ -60,7 +64,8 @@ docker compose up -d --build
 ```
 
 The first start creates `data/.env`, `data/SECRETS.txt`, the SQLite database, and the
-Telegram session directory. Read the generated credentials:
+Telegram session directory. If `WEB_PASSWORD` is set, no generated password is needed.
+Otherwise read the generated credentials:
 
 ```bash
 cat data/SECRETS.txt
@@ -76,7 +81,7 @@ Required values are `API_ID`, `API_HASH`, `BOT_TOKEN`, and `ADMIN_IDS`. Set
 `DEFAULT_TARGET` if you do not want to choose a target per job. Set `TARGET_CHANNELS` to the
 channels that should appear in the web picker (private channels use their numeric `-100...`
 IDs; titles are resolved automatically). Set `APP_URL` to the public URL when running behind
-a reverse proxy, for example `https://yt.c4.lt/tg`.
+a reverse proxy, for example `https://tg.example.com/tg`.
 
 Apply the settings and check the containers:
 
@@ -127,6 +132,23 @@ PUID=1000 PGID=1000 docker compose up -d
 Do not run the host daemon and the Docker worker against the same bot at the same time. Stop
 the systemd service or the temporary CLI daemon before switching to Docker.
 
+### CasaOS (custom app)
+
+The prebuilt multi-arch image is published to GHCR as `ghcr.io/ciabutas/tgu:latest` by the
+GitHub Actions workflow. No local build is required.
+
+1. In CasaOS open **App Store → Custom Install → Import Docker Compose** and paste
+   [`deploy/casaos-compose.yml`](deploy/casaos-compose.yml).
+2. Set `WEB_PASSWORD` in the app's environment, or leave it empty and read the generated
+   password from `/DATA/AppData/tg-uploader/data/SECRETS.txt`.
+3. Start the app, then edit `/DATA/AppData/tg-uploader/data/.env` with `API_ID`, `API_HASH`,
+   `BOT_TOKEN`, `ADMIN_IDS`, and optionally `DEFAULT_TARGET` / `TARGET_CHANNELS`.
+4. Restart the app. The web panel is on port `8035` at `/tg/`; the worker starts as soon as
+   the credentials are present.
+
+The template uses the same `/DATA/AppData/tg-uploader/data` volume for both containers. Do not
+run the host daemon or another worker with the same bot token/session at the same time.
+
 ### Docker watched folders
 
 Mount a media directory read-only in `docker-compose.yml`:
@@ -162,8 +184,8 @@ location /tg/ {
 }
 ```
 
-Set `APP_URL=https://yt.c4.lt/tg` in `data/.env`, restart, then use
-<https://yt.c4.lt/tg/>. The container's own nginx also accepts direct access on port `8080`.
+Set `APP_URL=https://tg.example.com/tg` in `data/.env`, restart, then use
+<https://tg.example.com/tg/>. The container's own nginx also accepts direct access on port `8080`.
 
 ### Docker migration from the host install
 
@@ -175,7 +197,7 @@ sudo systemctl stop tgapp 2>/dev/null || true
 sudo systemctl disable tgapp 2>/dev/null || true
 
 mkdir -p data
-cp -a /home/c4-yt/.tgapp/. data/
+cp -a /home/tgapp/.tgapp/. data/
 chown -R "$(id -u):$(id -g)" data
 ```
 
@@ -186,7 +208,7 @@ recreated automatically from the bot token; no phone login is involved.
 ## Host quick start (without Docker)
 
 ```bash
-cd /home/c4-yt/htdocs/yt.c4.lt/tg
+cd /opt/tg-uploader
 
 # Dependencies (already installed in this copy)
 composer install --no-dev --optimize-autoloader
@@ -197,7 +219,7 @@ php bin/setup.php
 # Fill in Telegram credentials and access control.
 # Required: API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS
 # Recommended: DEFAULT_TARGET
-nano /home/c4-yt/.tgapp/.env
+nano /home/tgapp/.tgapp/.env
 
 # Validate the environment and database.
 php bin/check.php
@@ -212,10 +234,13 @@ php bin/daemon.php
 Read the generated web password and API token with:
 
 ```bash
-cat /home/c4-yt/.tgapp/SECRETS.txt
+cat /home/tgapp/.tgapp/SECRETS.txt
 ```
 
-Open <https://yt.c4.lt/tg/> and sign in. Change the password at any time with:
+To use a plain password instead of the generated hash, set `WEB_PASSWORD` in
+`/home/tgapp/.tgapp/.env` or in the process environment. When both are set,
+`WEB_PASSWORD` wins. Open <https://tg.example.com/tg/> and sign in. Change the hash-based
+password at any time with:
 
 ```bash
 php bin/hash-password.php 'new-password' --write
@@ -223,7 +248,7 @@ php bin/hash-password.php 'new-password' --write
 
 ## Configuration
 
-All runtime configuration is in `/home/c4-yt/.tgapp/.env` (host) or `data/.env` (Docker),
+All runtime configuration is in `/home/tgapp/.tgapp/.env` (host) or `data/.env` (Docker),
 mode `0600`. The full commented template is in [`.env.example`](.env.example). The Docker image
 always keeps its internal runtime paths under `/data`, even if a copied host `.env` contains
 host paths.
@@ -237,7 +262,8 @@ Important values:
 | `ADMIN_IDS` | Comma-separated Telegram numeric user IDs allowed to use the bot |
 | `DEFAULT_TARGET` | Fallback target(s), e.g. `@channel` or `-1001234567890`; comma-separate several |
 | `TARGET_CHANNELS` | Channels shown in the web picker; IDs or `@usernames`, comma-separated |
-| `WEB_PASSWORD_HASH` | Password hash generated by `bin/hash-password.php` |
+| `WEB_PASSWORD` | Plain web login password; convenient as a Docker/Compose variable and takes precedence over `WEB_PASSWORD_HASH` |
+| `WEB_PASSWORD_HASH` | Password hash generated by `bin/hash-password.php` (used when `WEB_PASSWORD` is empty) |
 | `API_TOKEN` | Bearer token for `/api/v1` |
 | `APP_URL` | Public URL; determines the cookie/route base path |
 | `MAX_FILE_BYTES` | Default `2147483648` (2 GB) |
@@ -285,11 +311,11 @@ each target. The job table displays channel titles when they are known.
 Set one or more directories in `WATCH_DIRS` (inside `ALLOWED_LOCAL_ROOTS`) and restart the
 daemon. New files with an allowed extension are queued once their mtime is older than
 `WATCH_STABLE_SECONDS`, which avoids uploading files that are still being copied. State is kept
-in `/home/c4-yt/.tgapp/watch-state.json` on the host, or `/data/watch-state.json` in Docker.
+in `/home/tgapp/.tgapp/watch-state.json` on the host, or `/data/watch-state.json` in Docker.
 
 ```dotenv
 # Host
-WATCH_DIRS=/home/c4-yt/incoming,/home/c4-yt/recordings
+WATCH_DIRS=/home/tgapp/incoming,/home/tgapp/recordings
 WATCH_TARGET=-1001234567890
 WATCH_STABLE_SECONDS=30
 ```
@@ -313,14 +339,14 @@ On the current host nginx, `/tg/<path>` is not rewritten to the front controller
 uses a self-contained route parameter and works with that server unchanged. The Docker nginx
 config also supports pretty `/tg/login` and `/tg/api/v1/...` routes. Both forms work in Docker:
 
-- Panel: <https://yt.c4.lt/tg/>
-- Login: `https://yt.c4.lt/tg/index.php?r=%2Flogin`
-- Internal API: `https://yt.c4.lt/tg/index.php?r=%2Fapi%2Fstats`
+- Panel: <https://tg.example.com/tg/>
+- Login: `https://tg.example.com/tg/index.php?r=%2Flogin`
+- Internal API: `https://tg.example.com/tg/index.php?r=%2Fapi%2Fstats`
 
 All links and AJAX requests in the panel are generated this way. The external API uses:
 
 ```text
-https://yt.c4.lt/tg/index.php?r=%2Fapi%2Fv1
+https://tg.example.com/tg/index.php?r=%2Fapi%2Fv1
 ```
 
 If you want pretty paths like `/tg/login` and `/tg/api/v1/jobs`, add a named-location rewrite
@@ -329,7 +355,7 @@ optional; the query-string routes continue to work.
 
 ```bash
 sudo cp deploy/nginx-tg.conf /etc/nginx/snippets/tgapp.conf
-# Include it inside the server { ... } block for yt.c4.lt:
+# Include it inside the server { ... } block for tg.example.com:
 #   include /etc/nginx/snippets/tgapp.conf;
 sudo nginx -t
 sudo systemctl reload nginx
@@ -357,8 +383,8 @@ caption becomes the Telegram caption. All commands are restricted to `ADMIN_IDS`
 You can also enqueue from the command line:
 
 ```bash
-php bin/enqueue.php --source /home/c4-yt/video.mp4 --target @my_channel --caption "Hello"
-php bin/enqueue.php --source /home/c4-yt/video.mp4 --target '-1001111111111,-1002222222222'
+php bin/enqueue.php --source /home/tgapp/video.mp4 --target @my_channel --caption "Hello"
+php bin/enqueue.php --source /home/tgapp/video.mp4 --target '-1001111111111,-1002222222222'
 php bin/enqueue.php --source 'https://youtu.be/XXXX' --target @my_channel
 php bin/enqueue.php --source 'https://example.com/video.mp4' --type url --wait
 ```
@@ -368,8 +394,8 @@ php bin/enqueue.php --source 'https://example.com/video.mp4' --type url --wait
 See [`docs/API.md`](docs/API.md) for the endpoint reference and curl examples. In short:
 
 ```bash
-TOKEN=$(awk '/^API token:/ {print $3}' /home/c4-yt/.tgapp/SECRETS.txt)
-BASE='https://yt.c4.lt/tg/index.php'
+TOKEN=$(awk '/^API token:/ {print $3}' /home/tgapp/.tgapp/SECRETS.txt)
+BASE='https://tg.example.com/tg/index.php'
 
 curl -H "Authorization: Bearer $TOKEN" "$BASE?r=%2Fapi%2Fv1%2Fhealth"
 ```
@@ -416,7 +442,7 @@ Logs:
 
 ```bash
 journalctl -u tgapp -f
-tail -f /home/c4-yt/.tgapp/logs/{daemon,bot,worker,web}.log
+tail -f /home/tgapp/.tgapp/logs/{daemon,bot,worker,web}.log
 ```
 
 The daemon holds the MadelineProto session. Stop `tgapp` before running
@@ -427,7 +453,7 @@ systemd restarts it. A simple restart policy is already configured.
 
 ## Security notes
 
-- Keep `/home/c4-yt/.tgapp/` (host) or `data/` (Docker) outside the document root and mode
+- Keep `/home/tgapp/.tgapp/` (host) or `data/` (Docker) outside the document root and mode
   `0700`; `.env` and `SECRETS.txt` are `0600`.
 - Only administrators in `ADMIN_IDS` can control the bot. The web panel is password-only and
   uses an HttpOnly/Secure/SameSite session cookie plus CSRF tokens.
@@ -438,7 +464,7 @@ systemd restarts it. A simple restart policy is already configured.
 - Local CLI jobs are restricted to `ALLOWED_LOCAL_ROOTS`.
 - Delete `SECRETS.txt` after storing the password/token somewhere safe.
 - The app stores the Telegram `file_id` and technical metadata, not the media itself, but it
-  does temporarily store uploads/downloads under `/home/c4-yt/.tgapp/` or Docker's `data/`.
+  does temporarily store uploads/downloads under `/home/tgapp/.tgapp/` or Docker's `data/`.
 
 ## Troubleshooting
 
@@ -455,7 +481,7 @@ proxy in front must allow the same size.
 
 **The daemon is offline in the panel.**
 Host: start `tgapp`, or run `php bin/daemon.php`. Check `journalctl -u tgapp` and
-`/home/c4-yt/.tgapp/logs/daemon.log`.
+`/home/tgapp/.tgapp/logs/daemon.log`.
 Docker: `docker compose logs -f worker` and `make web-logs`. The worker waits for credentials
 until `data/.env` contains `API_ID`, `API_HASH`, and `BOT_TOKEN`; then restart with
 `docker compose restart worker`.
@@ -474,7 +500,7 @@ Set `TGAPP_PORT=8081` (or another free port) in the Compose environment and run
 
 **Docker: the public panel still shows the old host app.**
 Make sure the host nginx proxies the `/tg/` prefix to `http://127.0.0.1:8080` and preserves the
-path, then set `APP_URL=https://yt.c4.lt/tg` in `data/.env` and restart.
+path, then set `APP_URL=https://tg.example.com/tg` in `data/.env` and restart.
 
 **A job fails with "Cannot resolve target".**
 Add the bot to the channel/group as an administrator with post permission, then set the

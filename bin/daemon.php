@@ -57,7 +57,7 @@ try {
 
     Bot::startAndLoopBot($config->sessionPath, $config->botToken, $settings);
 } catch (\Throwable $e) {
-    $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: '/home/c4-yt/.tgapp'), '/');
+    $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: \TgApp\Config::homeDir() . '/.tgapp'), '/');
     $logDir = rtrim((string) (getenv('LOG_DIR') ?: $runtime . '/logs'), '/');
     @mkdir($logDir, 0700, true);
     $message = '[' . date('c') . '] daemon fatal: ' . $e::class . ': ' . $e->getMessage() . "\n";

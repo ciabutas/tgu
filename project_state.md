@@ -1,12 +1,12 @@
 # Project State — TG Uploader
 
-Last updated: **2026-12-07**
+Last updated: **2026-12-08**
 
 This file is a rebuild/operations cheat sheet. It intentionally contains **no real
 credentials**. Secrets live only in:
 
-- `/home/c4-yt/.tgapp/.env` — runtime configuration and Telegram credentials
-- `/home/c4-yt/.tgapp/SECRETS.txt` — generated web password and API token
+- `/home/tgapp/.tgapp/.env` — runtime configuration and Telegram credentials
+- `/home/tgapp/.tgapp/SECRETS.txt` — generated web password and API token
 
 > If this file is inside the web root, do not add tokens, password hashes, API hashes, bot
 > tokens, or private channel IDs to it.
@@ -36,18 +36,18 @@ Output:
 
 | Item | Value |
 | --- | --- |
-| Public URL | `https://yt.c4.lt/tg/` |
-| Gitea repository | `http://192.168.0.5:3000/admin/tg-uploader` |
-| Project root | `/home/c4-yt/htdocs/yt.c4.lt/tg` |
-| Runtime root | `/home/c4-yt/.tgapp` (`0700`, outside docroot) |
+| Public URL | `https://tg.example.com/tg/` |
+| Gitea repository | `http://GITEA-HOST:3000/OWNER/tg-uploader` |
+| Project root | `/opt/tg-uploader` |
+| Runtime root | `/home/tgapp/.tgapp` (`0700`, outside docroot) |
 | Docker deployment | `Dockerfile`, `docker-compose.yml`, `docker/`, `Makefile`; added 2026-12-06, not started at last check |
 | Docker runtime | `./data` bind-mounted to `/data`; web and worker containers share it |
-| Telegram bot | `@upsme_bot` (public username; token is in runtime `.env`) |
-| Web PHP | PHP 8.3.37 FPM, custom pool `yt.c4.lt` running as `c4-yt` |
+| Telegram bot | `@your_bot` (public username; token is in runtime `.env`) |
+| Web PHP | PHP 8.3.37 FPM, custom pool `tg.example.com` running as `tgapp` |
 | CLI PHP | PHP 8.4.28 |
 | nginx | 1.30.8 |
 | ffmpeg / ffprobe | 7.1.5 |
-| yt-dlp | 2026.12.06 at `/home/c4-yt/.tgapp/bin/yt-dlp` |
+| yt-dlp | 2026.12.06 at `/home/tgapp/.tgapp/bin/yt-dlp` |
 | Composer | 2.8.10 |
 | Queue at last check | test history only; no pending jobs |
 | Watcher | disabled (`WATCH_DIRS` empty) |
@@ -56,7 +56,7 @@ Output:
 | Service | `deploy/tgapp.service`; at last check **not installed** and a temporary `php bin/daemon.php` was running |
 | Health at last check | `php bin/check.php` → `0 failure(s), 0 warning(s)` |
 
-The web/FPM pool runs as **`c4-yt`**, not `www-data`, in this deployment. That is why the
+The web/FPM pool runs as **`tgapp`**, not `www-data`, in this deployment. That is why the
 project and runtime directories can be group-private. On a rebuild, either keep that pool
 user or grant the web user read access to the project and write access to the runtime
 directories.
@@ -118,7 +118,7 @@ composer platform constraint in mind: `composer.json` currently pins `8.3.37`.
 ### 4.2 Install project dependencies
 
 ```bash
-cd /home/c4-yt/htdocs/yt.c4.lt/tg
+cd /opt/tg-uploader
 composer install --no-dev --optimize-autoloader
 ```
 
@@ -129,8 +129,8 @@ Composer.
 
 ```bash
 php bin/setup.php
-chmod 700 /home/c4-yt/.tgapp
-chmod 600 /home/c4-yt/.tgapp/.env /home/c4-yt/.tgapp/SECRETS.txt
+chmod 700 /home/tgapp/.tgapp
+chmod 600 /home/tgapp/.tgapp/.env /home/tgapp/.tgapp/SECRETS.txt
 ```
 
 `bin/setup.php` is safe to re-run: it does **not** overwrite an existing `.env`.
@@ -138,7 +138,7 @@ chmod 600 /home/c4-yt/.tgapp/.env /home/c4-yt/.tgapp/SECRETS.txt
 It creates:
 
 ```text
-/home/c4-yt/.tgapp/
+/home/tgapp/.tgapp/
 ├── .env
 ├── SECRETS.txt
 ├── sessions/
@@ -150,7 +150,7 @@ It creates:
 └── web-sessions/
 ```
 
-### 4.4 Fill in `/home/c4-yt/.tgapp/.env`
+### 4.4 Fill in `/home/tgapp/.tgapp/.env`
 
 Use `.env.example` as the canonical template. Minimum required values:
 
@@ -161,14 +161,15 @@ BOT_TOKEN=...
 ADMIN_IDS=...
 DEFAULT_TARGET=-100...          # or @channel; comma-separated for several
 TARGET_CHANNELS=-100...,-100... # channels shown in the web picker
+WEB_PASSWORD=                   # optional plaintext login password (wins over the hash)
 WEB_PASSWORD_HASH=...
 API_TOKEN=...
-APP_URL=https://yt.c4.lt/tg
-TGAPP_RUNTIME=/home/c4-yt/.tgapp
-SESSION_PATH=/home/c4-yt/.tgapp/sessions/bot.madeline
-DB_PATH=/home/c4-yt/.tgapp/db/queue.sqlite
+APP_URL=https://tg.example.com/tg
+TGAPP_RUNTIME=/home/tgapp/.tgapp
+SESSION_PATH=/home/tgapp/.tgapp/sessions/bot.madeline
+DB_PATH=/home/tgapp/.tgapp/db/queue.sqlite
 MAX_FILE_BYTES=2147483648
-YTDLP_BIN=/home/c4-yt/.tgapp/bin/yt-dlp
+YTDLP_BIN=/home/tgapp/.tgapp/bin/yt-dlp
 ```
 
 Important: `API_ID`/`API_HASH` identify the MTProto **application**, not a phone account.
@@ -182,11 +183,11 @@ To find your Telegram user ID, start the bot and send `/id`, then put the report
 The distro package is often too old. Use a current standalone binary:
 
 ```bash
-mkdir -p /home/c4-yt/.tgapp/bin
+mkdir -p /home/tgapp/.tgapp/bin
 curl -fL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
-  -o /home/c4-yt/.tgapp/bin/yt-dlp
-chmod 755 /home/c4-yt/.tgapp/bin/yt-dlp
-/home/c4-yt/.tgapp/bin/yt-dlp --version
+  -o /home/tgapp/.tgapp/bin/yt-dlp
+chmod 755 /home/tgapp/.tgapp/bin/yt-dlp
+/home/tgapp/.tgapp/bin/yt-dlp --version
 ```
 
 Set `YTDLP_BIN` to that path. For age/region-restricted videos, set `YTDLP_COOKIES` to a
@@ -208,7 +209,7 @@ daemon, rename/remove `sessions/bot.madeline`, then run `bin/login.php` again.
 ### 4.7 Install the systemd service
 
 ```bash
-cd /home/c4-yt/htdocs/yt.c4.lt/tg
+cd /opt/tg-uploader
 sudo cp deploy/tgapp.service /etc/systemd/system/tgapp.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now tgapp
@@ -220,11 +221,11 @@ Do not run the temporary daemon and the systemd service at the same time.
 
 The unit uses:
 
-- `User=c4-yt`, `Group=c4-yt`
-- `WorkingDirectory=/home/c4-yt/htdocs/yt.c4.lt/tg`
-- `Environment=TGAPP_RUNTIME=/home/c4-yt/.tgapp`
+- `User=tgapp`, `Group=tgapp`
+- `WorkingDirectory=/opt/tg-uploader`
+- `Environment=TGAPP_RUNTIME=/home/tgapp/.tgapp`
 - `ExecStart=/usr/bin/php .../bin/daemon.php`
-- `ProtectHome=read-only` with `ReadWritePaths=/home/c4-yt/.tgapp`
+- `ProtectHome=read-only` with `ReadWritePaths=/home/tgapp/.tgapp`
 
 If you move the runtime directory, update both `TGAPP_RUNTIME` and `ReadWritePaths`.
 
@@ -233,9 +234,9 @@ If you move the runtime directory, update both `TGAPP_RUNTIME` and `ReadWritePat
 The app currently works **without a front-controller rewrite** by using query-string routes:
 
 ```text
-https://yt.c4.lt/tg/
-https://yt.c4.lt/tg/index.php?r=%2Flogin
-https://yt.c4.lt/tg/index.php?r=%2Fapi%2Fv1%2Fhealth
+https://tg.example.com/tg/
+https://tg.example.com/tg/index.php?r=%2Flogin
+https://tg.example.com/tg/index.php?r=%2Fapi%2Fv1%2Fhealth
 ```
 
 The site's existing nginx config does not rewrite every `/tg/<path>` to `index.php`, so keep
@@ -245,7 +246,7 @@ Optional pretty routes:
 
 ```bash
 sudo cp deploy/nginx-tg.conf /etc/nginx/snippets/tgapp.conf
-# Include inside the yt.c4.lt server { ... } block:
+# Include inside the tg.example.com server { ... } block:
 #   include /etc/nginx/snippets/tgapp.conf;
 sudo nginx -t
 sudo systemctl reload nginx
@@ -263,16 +264,16 @@ returns **413**, lower `WEB_CHUNK_SIZE` (for example `524288`) or raise
 
 ```bash
 # Unauthenticated health
-curl -fsS 'https://yt.c4.lt/tg/index.php?r=%2Fhealth'
+curl -fsS 'https://tg.example.com/tg/index.php?r=%2Fhealth'
 
 # Authenticated API health
-TOKEN=$(awk '/^API token:/ {print $3}' /home/c4-yt/.tgapp/SECRETS.txt)
-BASE='https://yt.c4.lt/tg/index.php'
+TOKEN=$(awk '/^API token:/ {print $3}' /home/tgapp/.tgapp/SECRETS.txt)
+BASE='https://tg.example.com/tg/index.php'
 curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE?r=%2Fapi%2Fv1%2Fhealth"
 
 # CLI queue test against a private test channel
-cd /home/c4-yt/htdocs/yt.c4.lt/tg
-php bin/enqueue.php --source /home/c4-yt/test.mp4 --target '<chat_id>' --wait
+cd /opt/tg-uploader
+php bin/enqueue.php --source /home/tgapp/test.mp4 --target '<chat_id>' --wait
 ```
 
 ### 4.10 Docker deployment
@@ -292,9 +293,10 @@ Files added for Docker:
 Quick start:
 
 ```bash
-cd /home/c4-yt/htdocs/yt.c4.lt/tg
+cd /opt/tg-uploader
 mkdir -p data
-docker compose up -d --build
+WEB_PASSWORD='choose-a-strong-password' docker compose up -d --build
+# Without WEB_PASSWORD, read the generated password:
 cat data/SECRETS.txt
 nano data/.env   # set API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET, TARGET_CHANNELS, APP_URL
 docker compose restart
@@ -303,6 +305,9 @@ docker compose exec -u www-data web php bin/check.php
 
 Docker notes:
 
+- Set the web login password with the `WEB_PASSWORD` environment variable (for example in
+  `docker-compose.yml`, CasaOS, or a local `.env`). It takes precedence over
+  `WEB_PASSWORD_HASH`, so no generated password is required.
 - The web container listens on `8080` by default (`TGAPP_PORT` overrides it).
 - `./data` is mounted as `/data` in both containers. The entrypoint runs as the owner of
   `./data`; if Docker created it as root, run `sudo chown -R "$(id -u):$(id -g)" data`.
@@ -317,7 +322,7 @@ Docker notes:
 
 Then verify:
 
-1. Web login at `https://yt.c4.lt/tg/`.
+1. Web login at `https://tg.example.com/tg/`.
 2. Bot: send `/start`, `/id`, `/target`, then a small video/document.
 3. Telegram target channel receives the media.
 4. `file_id` appears in the panel/API after the job reaches `done`.
@@ -326,7 +331,7 @@ Then verify:
 ## 5. Runtime files and what to back up
 
 ```text
-/home/c4-yt/.tgapp/
+/home/tgapp/.tgapp/
 ├── .env                  # credentials/config, 0600
 ├── SECRETS.txt           # web password + API token, 0600
 ├── sessions/
@@ -353,7 +358,7 @@ To migrate safely, stop the daemon first so SQLite WAL is not being written:
 ```bash
 sudo systemctl stop tgapp 2>/dev/null || true
 pkill -f '^php bin/daemon.php$' || true
-rsync -a /home/c4-yt/.tgapp/ /backup/tgapp-runtime/
+rsync -a /home/tgapp/.tgapp/ /backup/tgapp-runtime/
 ```
 
 Minimum backup for a rebuild: `.env`, `sessions/`, `db/`, `watch-state.json` if used, and the
@@ -395,8 +400,8 @@ the session, run `bin/login.php` again.
 
 | Variable | Default / note |
 | --- | --- |
-| `APP_URL` | `https://yt.c4.lt/tg`; controls base path and cookie path |
-| `TGAPP_RUNTIME` | `/home/c4-yt/.tgapp`; must be the same for web and CLI |
+| `APP_URL` | `https://tg.example.com/tg`; controls base path and cookie path |
+| `TGAPP_RUNTIME` | `/home/tgapp/.tgapp`; must be the same for web and CLI |
 | `MAX_FILE_BYTES` | `2147483648` (2 GB); keep at/below the MTProto bot ceiling |
 | `WEB_CHUNK_SIZE` | `1048576` (1 MiB); capped at 16 MiB by `Config` |
 | `UPLOAD_PARALLEL_CHUNKS` | `8` |
@@ -410,8 +415,10 @@ the session, run `bin/login.php` again.
 | `ALLOW_YOUTUBE` | `true` |
 | `ALLOW_PRIVATE_URLS` | `false`; keep false on an untrusted host (SSRF protection) |
 | `TARGET_CHANNELS` | comma/space-separated channel IDs or `@usernames` shown in the web picker; titles come from Bot API `getChat` |
-| `ALLOWED_LOCAL_ROOTS` | `/home/c4-yt`; local/watch/CLI paths must resolve inside this |
-| `YTDLP_BIN` | use `/home/c4-yt/.tgapp/bin/yt-dlp`, not the distro binary |
+| `WEB_PASSWORD` | optional plaintext login password; convenient as a Docker/Compose variable and takes precedence over `WEB_PASSWORD_HASH` |
+| `WEB_PASSWORD_HASH` | generated hash used when `WEB_PASSWORD` is empty |
+| `ALLOWED_LOCAL_ROOTS` | `/home/tgapp`; local/watch/CLI paths must resolve inside this |
+| `YTDLP_BIN` | use `/home/tgapp/.tgapp/bin/yt-dlp`, not the distro binary |
 | `YTDLP_COOKIES` | optional Netscape cookie file for age/region-restricted videos |
 | `WATCH_DIRS` | empty disables the watcher |
 | `WATCH_TARGET` | falls back to `DEFAULT_TARGET` |
@@ -426,7 +433,7 @@ settings usually take effect without an FPM restart.
 
 ## 8. Database schema (v3)
 
-SQLite file: `/home/c4-yt/.tgapp/db/queue.sqlite`
+SQLite file: `/home/tgapp/.tgapp/db/queue.sqlite`
 
 | Table | Purpose |
 | --- | --- |
@@ -452,10 +459,10 @@ instead of editing the initial schema only.
 Useful inspection commands:
 
 ```bash
-sqlite3 /home/c4-yt/.tgapp/db/queue.sqlite \
+sqlite3 /home/tgapp/.tgapp/db/queue.sqlite \
   'select id,status,source_type,file_name,progress,error from jobs order by id desc limit 10;'
 
-sqlite3 /home/c4-yt/.tgapp/db/queue.sqlite \
+sqlite3 /home/tgapp/.tgapp/db/queue.sqlite \
   'select key,value from meta;'
 ```
 
@@ -489,7 +496,7 @@ are the most reliable for private channels; the web panel resolves and displays 
 Base pattern:
 
 ```text
-https://yt.c4.lt/tg/index.php?r=<url-encoded-route>
+https://tg.example.com/tg/index.php?r=<url-encoded-route>
 ```
 
 Examples:
@@ -575,13 +582,13 @@ Keep these when rebuilding or refactoring:
 - **`bin/check.php` checks the CLI SAPI.** The web FPM pool is a different PHP version/user;
   verify FPM extensions and file permissions separately.
 - **`index.php` has a hard-coded fallback log path** to
-  `/home/c4-yt/.tgapp/logs/web.log`. Update it if the runtime path changes.
+  `/home/tgapp/.tgapp/logs/web.log`. Update it if the runtime path changes.
 - **`ALLOWED_LOCAL_ROOTS` is enforced with `realpath()`**. Watcher skips symlinks. Do not rely
   on path prefixes alone if you rewrite the check.
 - **URL downloads are SSRF-filtered.** Private/loopback/link-local/CGNAT ranges are blocked
   unless `ALLOW_PRIVATE_URLS=true`.
 - **The watcher state file de-duplicates on `path + size + mtime`.** Replacing a file with the
-  same size/mtime may not queue it; delete `/home/c4-yt/.tgapp/watch-state.json` or touch the
+  same size/mtime may not queue it; delete `/home/tgapp/.tgapp/watch-state.json` or touch the
   file if needed.
 - **`KEEP_SOURCES=false`** deletes downloaded/web temp files but never deletes original local
   files.
@@ -653,22 +660,22 @@ journalctl -u tgapp -f
 journalctl -u tgapp -n 100 --no-pager
 
 # app logs
-tail -f /home/c4-yt/.tgapp/logs/daemon.log
-tail -f /home/c4-yt/.tgapp/logs/bot.log
-tail -f /home/c4-yt/.tgapp/logs/worker.log
-tail -f /home/c4-yt/.tgapp/logs/web.log
+tail -f /home/tgapp/.tgapp/logs/daemon.log
+tail -f /home/tgapp/.tgapp/logs/bot.log
+tail -f /home/tgapp/.tgapp/logs/worker.log
+tail -f /home/tgapp/.tgapp/logs/web.log
 
 # health
 php bin/check.php
-curl -fsS 'https://yt.c4.lt/tg/index.php?r=%2Fhealth'
+curl -fsS 'https://tg.example.com/tg/index.php?r=%2Fhealth'
 ```
 
-Important: `/home/c4-yt/.tgapp/logs/daemon.out` only exists for the temporary
+Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
 `nohup` daemon. The systemd unit logs to the journal.
 
 ## 14. Security / operations checklist
 
-- [ ] `/home/c4-yt/.tgapp` is `0700`; `.env` and `SECRETS.txt` are `0600`.
+- [ ] `/home/tgapp/.tgapp` is `0700`; `.env` and `SECRETS.txt` are `0600`.
 - [ ] `SECRETS.txt` is deleted after the password/token is stored in a password manager.
 - [ ] `ALLOW_PRIVATE_URLS=false` unless the host is fully trusted.
 - [ ] `ALLOWED_LOCAL_ROOTS` is as narrow as practical.
@@ -687,7 +694,7 @@ Important: `/home/c4-yt/.tgapp/logs/daemon.out` only exists for the temporary
 - [ ] `systemctl is-active tgapp` returns `active`.
 - [ ] `/health` returns `ok: true` and a fresh daemon heartbeat.
 - [ ] `/api/v1/health` works with the Bearer token.
-- [ ] Web login works at `https://yt.c4.lt/tg/`.
+- [ ] Web login works at `https://tg.example.com/tg/`.
 - [ ] Small browser upload completes and returns a `file_id`.
 - [ ] Bot `/start`, `/id`, `/target`, `/channels` work.
 - [ ] Web picker shows channel titles rather than numeric IDs.

@@ -19,7 +19,7 @@ ARG YTDLP_VERSION=2026.12.06
 LABEL org.opencontainers.image.title="TG Uploader" \
       org.opencontainers.image.description="Self-hosted Telegram uploader using MadelineProto" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="http://192.168.0.5:3000/admin/tg-uploader"
+      org.opencontainers.image.source="https://github.com/ciabutas/tgu"
 
 # Container-specific paths and binaries. These deliberately take precedence over
 # host paths in an existing /data/.env (phpdotenv is loaded immutably).

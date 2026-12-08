@@ -1,5 +1,5 @@
 {
-    "name": "c4-yt/tg-uploader",
+    "name": "tgapp/tg-uploader",
     "description": "Large video uploader for Telegram using MadelineProto (MTProto, bypasses Bot API 50MB limit)",
     "type": "project",
     "license": "MIT",

@@ -96,7 +96,16 @@ case "${1:-web}" in
         ;;
     worker)
         log "Waiting for Telegram credentials in $RUNTIME/.env"
-        while ! run_as_app php -r "$CONFIG_CHECK" >/dev/null 2>&1; do
+        last_reason=""
+        while true; do
+            if check_output="$(run_as_app php -r "$CONFIG_CHECK" 2>&1)"; then
+                break
+            fi
+            reason="$(printf '%s\n' "$check_output" | head -n 1)"
+            if [ "$reason" != "$last_reason" ]; then
+                log "Worker not ready: ${reason:-unknown error}"
+                last_reason="$reason"
+            fi
             sleep 10
         done
         log "Starting Telegram daemon/worker"

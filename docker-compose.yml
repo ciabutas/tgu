@@ -8,6 +8,9 @@ x-tgapp: &tgapp
   image: tg-uploader:local
   environment:
     TGAPP_RUNTIME: /data
+    # Optional plaintext web login password. Pass it through the shell/UI instead
+    # of committing it. When set, it takes precedence over WEB_PASSWORD_HASH.
+    WEB_PASSWORD: ${WEB_PASSWORD:-}
     # Leave empty to use the owner of ./data. Set these only to override it.
     PUID: ${PUID:-}
     PGID: ${PGID:-}

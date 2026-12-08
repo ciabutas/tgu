@@ -102,10 +102,12 @@ if ($config->defaultTarget !== '') {
 } else {
     $warning('DEFAULT_TARGET is empty (set it, or use /target in the bot)');
 }
-if ($config->webPasswordHash !== '') {
+if ($config->webPassword !== '') {
+    $ok('WEB_PASSWORD is set (overrides WEB_PASSWORD_HASH)');
+} elseif ($config->webPasswordHash !== '') {
     $ok('WEB_PASSWORD_HASH is set');
 } else {
-    $error('WEB_PASSWORD_HASH is empty; web login is disabled');
+    $error('Neither WEB_PASSWORD nor WEB_PASSWORD_HASH is set; web login is disabled');
 }
 if (strlen($config->apiToken) >= 32) {
     $ok('API_TOKEN is set');

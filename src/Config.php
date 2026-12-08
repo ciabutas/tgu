@@ -5,7 +5,7 @@ namespace TgApp;
 use Dotenv\Dotenv;
 
 /**
- * Runtime configuration, loaded from /home/c4-yt/.tgapp/.env (or TGAPP_RUNTIME).
+ * Runtime configuration, loaded from ~/.tgapp/.env (or TGAPP_RUNTIME).
  *
  * The .env file lives outside the document root and is chmod 0600.
  */
@@ -34,6 +34,7 @@ final class Config
         public readonly string $defaultTarget,
         public readonly array $targetChannels,
         public readonly array $adminIds,
+        public readonly string $webPassword,
         public readonly string $webPasswordHash,
         public readonly string $apiToken,
         public readonly int $maxFileBytes,
@@ -68,7 +69,7 @@ final class Config
 
     public static function load(?string $runtimeDir = null): self
     {
-        $runtimeDir ??= self::stringEnv('TGAPP_RUNTIME', '/home/c4-yt/.tgapp');
+        $runtimeDir ??= self::stringEnv('TGAPP_RUNTIME', self::homeDir() . '/.tgapp');
         $runtimeDir = self::normalizePath($runtimeDir);
 
         self::ensureDir($runtimeDir);
@@ -89,7 +90,7 @@ final class Config
             self::ensureDir($dir);
         }
 
-        $appUrl = rtrim(self::stringEnv('APP_URL', 'https://yt.c4.lt/tg'), '/');
+        $appUrl = rtrim(self::stringEnv('APP_URL', 'http://localhost:8080/tg'), '/');
         $basePath = (string) (parse_url($appUrl, PHP_URL_PATH) ?: '/tg');
         if ($basePath === '' || $basePath[0] !== '/') {
             $basePath = '/' . $basePath;
@@ -111,13 +112,13 @@ final class Config
         }
 
         $roots = [];
-        foreach (preg_split('/[\s,]+/', self::stringEnv('ALLOWED_LOCAL_ROOTS', '/home/c4-yt')) ?: [] as $root) {
+        foreach (preg_split('/[\s,]+/', self::stringEnv('ALLOWED_LOCAL_ROOTS', self::homeDir())) ?: [] as $root) {
             if ($root !== '') {
                 $roots[] = rtrim(self::normalizePath($root), '/');
             }
         }
         if ($roots === []) {
-            $roots = ['/home/c4-yt'];
+            $roots = [self::homeDir()];
         }
 
         $watchDirs = [];
@@ -164,6 +165,7 @@ final class Config
             defaultTarget: self::stringEnv('DEFAULT_TARGET', ''),
             targetChannels: $targetChannels,
             adminIds: $adminIds,
+            webPassword: self::stringEnv('WEB_PASSWORD', ''),
             webPasswordHash: self::stringEnv('WEB_PASSWORD_HASH', ''),
             apiToken: self::stringEnv('API_TOKEN', ''),
             maxFileBytes: $maxFileBytes,
@@ -253,12 +255,12 @@ final class Config
     {
         // Re-parse from env on demand so the constructor signature stays readable.
         $roots = [];
-        foreach (preg_split('/[\s,]+/', self::stringEnv('ALLOWED_LOCAL_ROOTS', '/home/c4-yt')) ?: [] as $root) {
+        foreach (preg_split('/[\s,]+/', self::stringEnv('ALLOWED_LOCAL_ROOTS', self::homeDir())) ?: [] as $root) {
             if ($root !== '') {
                 $roots[] = rtrim(self::normalizePath($root), '/');
             }
         }
-        return $roots === [] ? ['/home/c4-yt'] : $roots;
+        return $roots === [] ? [self::homeDir()] : $roots;
     }
 
     private static function stringEnv(string $key, string $default): string
@@ -285,15 +287,41 @@ final class Config
         return in_array($value, ['1', 'true', 'yes', 'on'], true);
     }
 
+    /**
+     * Resolve the current user's home directory without assuming a username.
+     * HOME is set for CLI processes; PHP-FPM may need the passwd database.
+     */
+    public static function homeDir(): string
+    {
+        $home = getenv('HOME');
+        if (($home === false || $home === '') && isset($_SERVER['HOME'])) {
+            $home = (string) $_SERVER['HOME'];
+        }
+
+        if (!is_string($home) || $home === '' || $home[0] !== '/') {
+            $home = '';
+            if (function_exists('posix_getpwuid') && function_exists('posix_geteuid')) {
+                $pw = posix_getpwuid(posix_geteuid());
+                if (is_array($pw) && isset($pw['dir']) && is_string($pw['dir'])) {
+                    $home = $pw['dir'];
+                }
+            }
+        }
+
+        if (!is_string($home) || $home === '') {
+            $home = '/home/' . (get_current_user() ?: 'www-data');
+        }
+
+        return rtrim($home, '/') ?: '/';
+    }
+
     private static function normalizePath(string $path): string
     {
         if ($path === '~') {
-            $home = getenv('HOME') ?: '/home/' . (get_current_user() ?: 'c4-yt');
-            return $home;
+            return self::homeDir();
         }
         if (str_starts_with($path, '~/')) {
-            $home = getenv('HOME') ?: '/home/' . (get_current_user() ?: 'c4-yt');
-            return $home . substr($path, 1);
+            return self::homeDir() . substr($path, 1);
         }
         return rtrim($path, '/') ?: '/';
     }

@@ -7,7 +7,7 @@ if (PHP_SAPI !== 'cli') {
 }
 
 /**
- * One-time runtime setup. Creates $TGAPP_RUNTIME (default /home/c4-yt/.tgapp),
+ * One-time runtime setup. Creates $TGAPP_RUNTIME (default ~/.tgapp),
  * .env and a generated web password. Safe to run again: an existing .env is
  * never overwritten.
  */
@@ -18,12 +18,12 @@ date_default_timezone_set('UTC');
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
-$runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: '/home/c4-yt/.tgapp'), '/');
-$appUrl = rtrim((string) (getenv('APP_URL') ?: 'https://yt.c4.lt/tg'), '/');
+$runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: \TgApp\Config::homeDir() . '/.tgapp'), '/');
+$appUrl = rtrim((string) (getenv('APP_URL') ?: 'http://localhost:8080/tg'), '/');
 $ytdlpBin = (string) (getenv('YTDLP_BIN') ?: '/usr/bin/yt-dlp');
 $ffmpegBin = (string) (getenv('FFMPEG_BIN') ?: '/usr/bin/ffmpeg');
 $ffprobeBin = (string) (getenv('FFPROBE_BIN') ?: '/usr/bin/ffprobe');
-$allowedLocalRoots = (string) (getenv('ALLOWED_LOCAL_ROOTS') ?: '/home/c4-yt');
+$allowedLocalRoots = (string) (getenv('ALLOWED_LOCAL_ROOTS') ?: \TgApp\Config::homeDir());
 foreach (['', '/sessions', '/db', '/logs', '/tmp', '/chunks', '/downloads', '/web-sessions'] as $sub) {
     $dir = $runtime . $sub;
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
@@ -42,8 +42,13 @@ if (is_file($envFile)) {
     exit(0);
 }
 
-$password = rtrim(strtr(base64_encode(random_bytes(15)), '+/', 'Ab'), '=');
-$password = substr($password, 0, 20);
+$providedPassword = (string) (getenv('WEB_PASSWORD') ?: '');
+if ($providedPassword !== '') {
+    $password = $providedPassword;
+} else {
+    $password = rtrim(strtr(base64_encode(random_bytes(15)), '+/', 'Ab'), '=');
+    $password = substr($password, 0, 20);
+}
 $apiToken = bin2hex(random_bytes(32));
 $hash = password_hash($password, PASSWORD_DEFAULT);
 
@@ -63,7 +68,10 @@ DEFAULT_TARGET=
 # Channels shown in the web target picker (IDs or @usernames, comma separated).
 TARGET_CHANNELS=
 
-# Generated secrets. Change the password with: php bin/hash-password.php 'new-password' --write
+# Web login password. WEB_PASSWORD is convenient for Docker/Compose and takes
+# precedence over WEB_PASSWORD_HASH when both are set. Leave it empty to use the
+# generated hash below, or replace the hash with: php bin/hash-password.php 'new-password' --write
+WEB_PASSWORD=
 WEB_PASSWORD_HASH={$hash}
 API_TOKEN={$apiToken}
 
@@ -111,11 +119,14 @@ ENV;
 file_put_contents($envFile, $template);
 @chmod($envFile, 0600);
 
+$passwordLine = $providedPassword !== ''
+    ? 'Password:  (set via the WEB_PASSWORD environment variable)'
+    : "Password:  {$password}";
 $secrets = <<<TXT
 TG Uploader generated secrets
 =============================
 Web panel: {$appUrl}/
-Password:  {$password}
+{$passwordLine}
 API token: {$apiToken}
 
 Keep this file private. Delete it after saving the password in your password manager.
@@ -126,9 +137,15 @@ file_put_contents($runtime . '/SECRETS.txt', $secrets);
 @chmod($runtime . '/SECRETS.txt', 0600);
 
 echo "Created {$envFile} (0600)\n";
-echo "Generated web password and API token in {$runtime}/SECRETS.txt (0600)\n";
+if ($providedPassword !== '') {
+    echo "WEB_PASSWORD was set; its hash was stored as a fallback in .env\n";
+} else {
+    echo "Generated web password and API token in {$runtime}/SECRETS.txt (0600)\n";
+}
 echo "\nNext steps:\n";
 echo "  1. Edit {$envFile}: API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET\n";
 echo "  2. php bin/check.php\n";
 echo "  3. Start the bot: php bin/daemon.php\n";
-echo "  4. Read the web password: cat {$runtime}/SECRETS.txt\n";
+if ($providedPassword === '') {
+    echo "  4. Read the web password: cat {$runtime}/SECRETS.txt\n";
+}

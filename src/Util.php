@@ -9,7 +9,7 @@ use Amp\Process\Process;
 
 final class Util
 {
-    public const USER_AGENT = 'tgapp/1.0 (+https://yt.c4.lt/tg)';
+    public const USER_AGENT = 'tgapp/1.0';
 
     public static function e(string|int|float|null $value): string
     {

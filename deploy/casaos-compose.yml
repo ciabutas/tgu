@@ -1,46 +1,53 @@
-# CasaOS "Install a customized app" / Portainer stack compose.
-#
-# 1. Build and push the image first (see README / docs below), then replace IMAGE below.
-# 2. In CasaOS: App Store -> Custom Install -> Import Docker Compose.
-# 3. After first start, open File Manager / SSH and edit:
-#      /DATA/AppData/tg-uploader/data/.env
-#    Set API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET, TARGET_CHANNELS.
-# 4. Restart the app. Read the generated web password from:
-#      /DATA/AppData/tg-uploader/data/SECRETS.txt
-
 name: tg-uploader
-
 services:
   web:
-    image: ghcr.io/YOUR_GITHUB_USER/tg-uploader:latest
+    cpu_shares: 90
+    command:
+      - web
     container_name: tg-uploader-web
-    command: ["web"]
+    deploy:
+      resources:
+        limits:
+          memory: 8192M
     environment:
-      TGAPP_RUNTIME: /data
-      PUID: "1000"
-      PGID: "1000"
-    ports:
-      - target: 80
-        published: "8080"
-        protocol: tcp
-    volumes:
-      - type: bind
-        source: /DATA/AppData/tg-uploader/data
-        target: /data
-    restart: unless-stopped
+      - PGID=1000
+      - PUID=1000
+      - TGAPP_RUNTIME=/data
+      - WEB_PASSWORD=${WEB_PASSWORD:-}
+    hostname: tg-uploader-web
+    init: true
     healthcheck:
       test:
         - CMD-SHELL
         - curl -fsS 'http://127.0.0.1/tg/index.php?r=%2Fhealth' >/dev/null
-      interval: 30s
       timeout: 5s
+      interval: 30s
       retries: 3
       start_period: 30s
+    image: ghcr.io/ciabutas/tgu:latest
+    labels:
+      icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
+    ports:
+      - target: 80
+        published: "8035"
+        protocol: tcp
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - type: bind
+        source: /DATA/AppData/tg-uploader/data
+        target: /data
     x-casaos:
       envs:
         - container: TGAPP_RUNTIME
           description:
             en_us: Runtime data directory inside the container.
+        - container: WEB_PASSWORD
+          description:
+            en_us: Web panel login password (optional; overrides WEB_PASSWORD_HASH).
         - container: PUID
           description:
             en_us: User ID that owns /data files (usually 1000 on CasaOS).
@@ -55,50 +62,85 @@ services:
         - container: /data
           description:
             en_us: Persistent runtime data (.env, session, SQLite DB, logs, uploads).
-
+    devices: []
+    cap_add: []
+    network_mode: bridge
+    privileged: false
   worker:
-    image: ghcr.io/YOUR_GITHUB_USER/tg-uploader:latest
+    cpu_shares: 90
+    command:
+      - worker
     container_name: tg-uploader-worker
-    command: ["worker"]
+    # No depends_on: the worker has its own credential wait loop and can start
+    # independently of the web container. This avoids a failed web healthcheck
+    # or a CasaOS dependency parser keeping the worker from starting.
+    deploy:
+      resources:
+        limits:
+          memory: 8192M
     environment:
-      TGAPP_RUNTIME: /data
-      PUID: "1000"
-      PGID: "1000"
+      - PGID=1000
+      - PUID=1000
+      - TGAPP_RUNTIME=/data
+      - WEB_PASSWORD=${WEB_PASSWORD:-}
+    hostname: tg-uploader-worker
+    image: ghcr.io/ciabutas/tgu:latest
+    init: true
+    labels:
+      icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - type: bind
         source: /DATA/AppData/tg-uploader/data
         target: /data
-    depends_on:
-      - web
-    restart: unless-stopped
-    stop_grace_period: 30s
     x-casaos:
       envs:
         - container: TGAPP_RUNTIME
           description:
             en_us: Runtime data directory inside the container.
+        - container: WEB_PASSWORD
+          description:
+            en_us: Web panel login password (optional; overrides WEB_PASSWORD_HASH).
       volumes:
         - container: /data
           description:
             en_us: Shared persistent runtime data (same as web).
-
+    ports: []
+    devices: []
+    cap_add: []
+    network_mode: bridge
+    privileged: false
 x-casaos:
   architectures:
     - amd64
     - arm64
-  main: web
   author: tg-uploader
   category: Media
   description:
-    en_us: Self-hosted Telegram uploader powered by MadelineProto. Upload files up to 2 GB through a bot, with a web panel, queue, multi-channel targets, and yt-dlp/URL support. After first start edit /DATA/AppData/tg-uploader/data/.env with BOT_TOKEN/API_ID/API_HASH/ADMIN_IDS, then restart.
+    en_us: Self-hosted Telegram uploader powered by MadelineProto. Upload files up
+      to 2 GB through a bot, with a web panel, queue, multi-channel targets, and
+      yt-dlp/URL support. After first start edit
+      /DATA/AppData/tg-uploader/data/.env with
+      BOT_TOKEN/API_ID/API_HASH/ADMIN_IDS, then restart. Stop any host daemon
+      using the same bot token before starting the worker.
   developer: tg-uploader
+  hostname: ""
   icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
+  index: /tg/
+  is_uncontrolled: false
+  main: web
+  port_map: "8035"
+  scheme: http
   screenshot_link: []
+  store_app_id: tg-uploader
   tagline:
     en_us: Upload large files to Telegram channels via web panel or bot.
   thumbnail: ""
   title:
+    custom: ""
     en_us: TG Uploader
-  index: /tg/
-  port_map: "8080"
-  scheme: http

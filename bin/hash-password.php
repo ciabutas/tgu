@@ -50,7 +50,7 @@ $hash = password_hash($password, PASSWORD_DEFAULT);
 echo "WEB_PASSWORD_HASH={$hash}\n";
 
 if ($write) {
-    $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: '/home/c4-yt/.tgapp'), '/');
+    $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: \TgApp\Config::homeDir() . '/.tgapp'), '/');
     $envFile = $runtime . '/.env';
     if (!is_file($envFile)) {
         fwrite(STDERR, "Cannot find {$envFile}\n");

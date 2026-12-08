@@ -10,7 +10,7 @@ if (PHP_SAPI !== 'cli') {
  * Queue a job from the command line.
  *
  * Examples:
- *   php bin/enqueue.php --source /home/c4-yt/video.mp4 --target @mychannel --caption "Hello"
+ *   php bin/enqueue.php --source /home/tgapp/video.mp4 --target @mychannel --caption "Hello"
  *   php bin/enqueue.php --source https://youtu.be/XXXX --target @mychannel --wait
  *   php bin/enqueue.php --source https://example.com/video.mp4 --type url
  */

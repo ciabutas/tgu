@@ -1,16 +1,16 @@
 [Unit]
 Description=TG Uploader Telegram bot and upload worker
-Documentation=https://yt.c4.lt/tg/
+Documentation=https://tg.example.com/tg/
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=c4-yt
-Group=c4-yt
-WorkingDirectory=/home/c4-yt/htdocs/yt.c4.lt/tg
-Environment=TGAPP_RUNTIME=/home/c4-yt/.tgapp
-ExecStart=/usr/bin/php /home/c4-yt/htdocs/yt.c4.lt/tg/bin/daemon.php
+User=tgapp
+Group=tgapp
+WorkingDirectory=/opt/tg-uploader
+Environment=TGAPP_RUNTIME=/home/tgapp/.tgapp
+ExecStart=/usr/bin/php /opt/tg-uploader/bin/daemon.php
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
@@ -20,7 +20,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=read-only
-ReadWritePaths=/home/c4-yt/.tgapp
+ReadWritePaths=/home/tgapp/.tgapp
 LimitNOFILE=65536
 StandardOutput=journal
 StandardError=journal

@@ -5,15 +5,15 @@ panel uses the session-based `/api/...` routes internally.
 
 ## Base URL and authentication
 
-The API root is `https://yt.c4.lt/tg/index.php?r=%2Fapi%2Fv1`; individual endpoints append
+The API root is `https://tg.example.com/tg/index.php?r=%2Fapi%2Fv1`; individual endpoints append
 their path to the encoded `r` value, as shown below. The `r` parameter is required by the
 current host nginx setup. Other query parameters (for example `limit`) can be sent normally
 after it. Docker's bundled nginx also accepts pretty paths such as `/tg/api/v1/health`.
 
 ```bash
 # Host install
-TOKEN=$(awk '/^API token:/ {print $3}' /home/c4-yt/.tgapp/SECRETS.txt)
-BASE='https://yt.c4.lt/tg/index.php'
+TOKEN=$(awk '/^API token:/ {print $3}' /home/tgapp/.tgapp/SECRETS.txt)
+BASE='https://tg.example.com/tg/index.php'
 
 # Docker install (default port 8080)
 # TOKEN=$(awk '/^API token:/ {print $3}' data/SECRETS.txt)
@@ -30,7 +30,7 @@ Authorization: Bearer <API_TOKEN>
 `401 {"error":"unauthorized"}`.
 
 There is also a small unauthenticated endpoint at
-`https://yt.c4.lt/tg/index.php?r=%2Fhealth` and a detailed authenticated one at
+`https://tg.example.com/tg/index.php?r=%2Fhealth` and a detailed authenticated one at
 `/api/v1/health`. The pretty path `/tg/health` works in the Docker image, or on the host after
 the optional nginx rewrite is enabled.
 
@@ -94,7 +94,7 @@ includes the delivered count in `error`.
 Unauthenticated and minimal; useful for a load balancer.
 
 ```bash
-curl -sS 'https://yt.c4.lt/tg/index.php?r=%2Fhealth'
+curl -sS 'https://tg.example.com/tg/index.php?r=%2Fhealth'
 ```
 
 ### `GET /api/v1/health`
