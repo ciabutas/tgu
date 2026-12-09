@@ -327,10 +327,11 @@ the first setup must add the ID manually.
 
 ### Setting the target
 
-Use the **Destinations** checkboxes in the web panel to select one or more channels. The
-list is built from `TARGET_CHANNELS`, `DEFAULT_TARGET`, and targets seen in previous jobs.
-Private channels have no public `@username`, so put their numeric `-100...` ID in
-`TARGET_CHANNELS`; the panel shows the channel title instead of the number.
+The **Destinations** list in the web panel shows every channel where the bot is an admin.
+The worker asks Telegram for the bot chat list and checks each chat with the Bot API. Select
+one or more channels in the multi-select box (Ctrl/Cmd or Shift to select more). The list
+refreshes every 15 minutes and at each worker start. `TARGET_CHANNELS` and `DEFAULT_TARGET`
+still work as extra hints, and chats seen in previous jobs stay in the list.
 
 From the bot, set one or more targets for the current chat:
 

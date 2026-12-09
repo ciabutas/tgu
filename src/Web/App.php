@@ -1916,8 +1916,8 @@ HTML;
             ? '<a class="button ghost" href="' . $setupUrl . '">Setup</a><a class="button ghost" href="' . $usersUrl . '">Users</a>'
             : '<a class="button ghost" href="' . $channelsUrl . '">My channels</a>';
         $targetHint = $isOwner
-            ? 'Select one or more channels. Leave all unchecked to use the configured default target.'
-            : 'Select one or more of your approved channels. Add the bot as admin in Telegram, then refresh My channels.';
+            ? 'This list shows the channels where the bot is an admin. Select one or more. Leave all unselected to use the configured default target.'
+            : 'This list shows your approved channels where the bot is an admin. Select one or more.';
         $manualTarget = $isOwner
             ? '<label>Additional target(s)
       <input type="text" id="targetInput" placeholder="@channel, -100… (comma separated)" value="' . $defaultTarget . '">
@@ -1968,7 +1968,10 @@ HTML;
   <section class="panel destinations">
     <h2>Destinations</h2>
     <p class="muted">{$targetHint}</p>
-    <div id="targetPicker" class="target-options" hidden></div>
+    <label>Channels
+      <select id="targetSelect" multiple size="6" hidden></select>
+    </label>
+    <p id="targetEmpty" class="muted" hidden>No channel found yet. Add the bot as an admin in Telegram.</p>
     {$manualTarget}
   </section>
 

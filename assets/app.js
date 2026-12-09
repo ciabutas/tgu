@@ -250,9 +250,9 @@
 
   function selectedTarget() {
     const picked = [];
-    const picker = $('targetPicker');
+    const picker = $('targetSelect');
     if (picker) {
-      picker.querySelectorAll('input[type=checkbox]:checked').forEach((box) => picked.push(box.value));
+      for (const option of picker.selectedOptions) picked.push(option.value);
     }
     const input = $('targetInput');
     const typed = input ? splitTargets(input.value) : [];
@@ -262,7 +262,8 @@
   }
 
   async function loadTargets() {
-    const picker = $('targetPicker');
+    const picker = $('targetSelect');
+    const empty = $('targetEmpty');
     if (!picker) return;
     try {
       const data = await api('/api/targets');
@@ -271,6 +272,7 @@
       if (targets.length === 0) {
         picker.textContent = '';
         picker.hidden = true;
+        if (empty) empty.hidden = false;
         return;
       }
       const defaults = splitTargets(data.default_target || defaultTarget);
@@ -287,23 +289,17 @@
       }
       picker.textContent = '';
       for (const target of targets) {
-        const label = document.createElement('label');
-        label.className = 'target-option';
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.value = target.peer_id;
-        checkbox.checked = selected.includes(target.peer_id)
+        const option = document.createElement('option');
+        option.value = target.peer_id;
+        option.textContent = target.title || target.peer_id;
+        if (target.username) option.textContent += ` (${target.username})`;
+        option.selected = selected.includes(target.peer_id)
           || (target.username && selected.includes(target.username));
-        const text = document.createElement('span');
-        text.textContent = target.title || target.peer_id;
-        if (target.username) text.textContent += ` (${target.username})`;
-        label.append(checkbox, text);
-        picker.appendChild(label);
+        picker.appendChild(option);
       }
       if (!picker.dataset.bound) {
         picker.addEventListener('change', () => {
-          const picked = [...picker.querySelectorAll('input[type=checkbox]:checked')]
-            .map((box) => box.value);
+          const picked = [...picker.selectedOptions].map((option) => option.value);
           if (picked.length > 0) {
             localStorage.setItem('tgapp_targets', JSON.stringify(picked));
           } else {
@@ -313,6 +309,7 @@
         picker.dataset.bound = '1';
       }
       picker.hidden = false;
+      if (empty) empty.hidden = true;
       await refresh();
     } catch {
       picker.textContent = '';

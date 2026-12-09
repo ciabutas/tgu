@@ -13,6 +13,7 @@ use danog\MadelineProto\EventHandler\Message;
 use danog\MadelineProto\EventHandler\Plugin\RestartPlugin;
 use danog\MadelineProto\EventHandler\SimpleFilter\Incoming;
 use danog\MadelineProto\SimpleEventHandler;
+use TgApp\BotApi;
 use TgApp\Config;
 use TgApp\Database;
 use TgApp\MediaProbe;
@@ -32,6 +33,7 @@ final class Bot extends SimpleEventHandler
     private int $lastRecover = 0;
     private int $lastPrune = 0;
     private int $lastWatch = 0;
+    private int $lastTargetScan = 0;
     private bool $stopping = false;
 
     /** @return list<class-string> */
@@ -65,10 +67,10 @@ final class Bot extends SimpleEventHandler
             $this->queue->setMeta('daemon_restart_requested_at', '');
             $this->interceptSignals();
             try {
-                $targets = $this->refreshKnownTargets();
-                $this->log('known targets refreshed: ' . count($targets));
+                $targets = $this->refreshTargetsFromDialogs();
+                $this->log('channels where the bot is admin: ' . count($targets));
             } catch (\Throwable $e) {
-                $this->log('known targets refresh failed: ' . $e->getMessage());
+                $this->log('channel discovery failed: ' . $e->getMessage());
             }
             $this->log('bot started');
         } catch (\Throwable $e) {
@@ -104,10 +106,28 @@ final class Bot extends SimpleEventHandler
             return;
         }
 
-        $message->reply(
-            "Send a video or document to queue it, or use /upload <url> | <caption>.\n"
-            . "Use /help for all commands."
-        );
+        // Hint only in the private chat. Plain text in a channel or group is ignored.
+        if ($this->isPrivateChat($message)) {
+            $message->reply(
+                "Send a video or document to queue it, or use /upload <url> | <caption>.\n"
+                . "Use /help for all commands."
+            );
+        }
+    }
+
+    /**
+     * True when the chat is the private chat of the bot with one user.
+     * Channels, supergroups and groups return false.
+     */
+    private function isPrivateChat(Message $message): bool
+    {
+        try {
+            $type = (string) ($this->getInfo($message->chatId)['type'] ?? '');
+        } catch (\Throwable $e) {
+            $this->log('chat type lookup failed: ' . $e->getMessage());
+            return false;
+        }
+        return $type === 'user' || $type === 'bot';
     }
 
     private function handleCommand(Message $message, string $command): void
@@ -422,6 +442,15 @@ final class Bot extends SimpleEventHandler
                 $this->queue->prune($this->config->jobRetentionDays);
                 $this->queue->pruneLoginAttempts();
             }
+            if ($now - $this->lastTargetScan >= 900 && empty($this->running)) {
+                $this->lastTargetScan = $now;
+                try {
+                    $count = count($this->refreshTargetsFromDialogs());
+                    $this->log("channels where the bot is admin: {$count}");
+                } catch (\Throwable $e) {
+                    $this->log('channel discovery failed: ' . $e->getMessage());
+                }
+            }
             if ($this->config->watchDirs !== [] && $now - $this->lastWatch >= $this->config->watchIntervalSeconds) {
                 $this->lastWatch = $now;
                 $this->scanWatchedFolders();
@@ -681,7 +710,7 @@ final class Bot extends SimpleEventHandler
     private function commandChannels(Message $message): void
     {
         try {
-            $targets = $this->refreshKnownTargets();
+            $targets = $this->refreshTargetsFromDialogs();
         } catch (\Throwable $e) {
             $targets = $this->queue->listTargets();
             if ($targets === []) {
@@ -691,11 +720,11 @@ final class Bot extends SimpleEventHandler
         }
 
         if ($targets === []) {
-            $message->reply('No channels found. Add the bot to a channel, then send /channels again.');
+            $message->reply('No channels found. Add the bot as an admin, then send /channels again.');
             return;
         }
 
-        $lines = ['Channels the bot can see:'];
+        $lines = ['Channels where the bot is an admin:'];
         foreach ($targets as $target) {
             $suffix = $target['username'] !== null ? ' ' . $target['username'] : '';
             $lines[] = '• ' . $target['title'] . $suffix . ' — ' . $target['peer_id'];
@@ -713,7 +742,63 @@ final class Bot extends SimpleEventHandler
      */
     private function refreshKnownTargets(array $extra = []): array
     {
-        return (new TargetRegistry($this->config, $this->queue))->refresh($extra);
+        return (new TargetRegistry($this->config, $this->queue, new BotApi($this->config)))->refresh($extra);
+    }
+
+    /**
+     * Ask Telegram for every chat of the bot account, then keep the channels
+     * where the bot is an admin. The Bot API check happens in TargetRegistry.
+     *
+     * @return list<array{peer_id:string,title:string,username:?string}>
+     */
+    private function refreshTargetsFromDialogs(): array
+    {
+        $peers = [];
+        try {
+            foreach ($this->getDialogIds() as $peer) {
+                if (is_int($peer) || is_string($peer)) {
+                    $peers[] = (string) $peer;
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->log('dialog list failed: ' . $e->getMessage());
+        }
+
+        // Keep chats found earlier: the dialog list can be slow to fill.
+        $stored = $this->queue->getMeta('bot_dialog_ids');
+        if ($stored !== null && $stored !== '') {
+            $old = json_decode($stored, true);
+            if (is_array($old)) {
+                foreach ($old as $id) {
+                    if (is_string($id) || is_int($id)) {
+                        $peers[] = (string) $id;
+                    }
+                }
+            }
+        }
+        $peers = array_values(array_unique($peers));
+        if ($peers === []) {
+            return $this->refreshKnownTargets();
+        }
+
+        $channels = [];
+        foreach ($peers as $peer) {
+            try {
+                $info = $this->getInfo($peer);
+            } catch (\Throwable) {
+                continue;
+            }
+            if (!is_array($info)) {
+                continue;
+            }
+            if (in_array((string) ($info['type'] ?? ''), ['channel', 'supergroup', 'group', 'chat'], true)) {
+                $channels[] = $peer;
+            }
+        }
+        if ($channels !== []) {
+            $this->queue->setMeta('bot_dialog_ids', (string) json_encode($channels));
+        }
+        return $this->refreshKnownTargets($channels);
     }
 
     /** @return list<string> */

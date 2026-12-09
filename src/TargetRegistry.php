@@ -5,15 +5,17 @@ namespace TgApp;
 /**
  * Resolve channel names for the web target picker.
  *
- * Bots cannot call messages.getDialogs, so the registry is built from the
- * configured channel list, job history and the configured default target.
- * Titles are resolved with the Bot API getChat method and cached in SQLite.
+ * The worker passes the chats it finds in the bot dialog list. The registry
+ * also adds the configured channel list, job history and default target.
+ * Titles are resolved with the Bot API getChat method, and only chats where
+ * the bot is an admin stay in the list. Results are cached in SQLite.
  */
 final class TargetRegistry
 {
     public function __construct(
         private readonly Config $config,
         private readonly Queue $queue,
+        private readonly ?BotApi $botApi = null,
     ) {
     }
 
@@ -78,9 +80,44 @@ final class TargetRegistry
         }
 
         $targets = array_values($targets);
+        if ($targets !== []) {
+            $verified = $this->keepBotAdmin($targets);
+            if ($verified === null) {
+                // The Bot API did not answer: keep the last known list.
+                return $previous !== [] ? $previous : $targets;
+            }
+            $targets = $verified;
+        }
         usort($targets, static fn (array $a, array $b): int => strcasecmp($a['title'], $b['title']));
         $this->queue->replaceTargets($targets);
         return $targets;
+    }
+
+    /**
+     * Keep only the chats where the bot is an admin and can post.
+     *
+     * @param list<array{peer_id:string,title:string,username:?string}> $targets
+     * @return list<array{peer_id:string,title:string,username:?string}>|null null when the Bot API is unreachable
+     */
+    private function keepBotAdmin(array $targets): ?array
+    {
+        if ($this->botApi === null) {
+            return $targets;
+        }
+        $botId = $this->botApi->botId();
+        if ($botId === null) {
+            return null;
+        }
+        $kept = [];
+        foreach ($targets as $target) {
+            if ($this->botApi->isBotAdmin((string) $target['peer_id'], $botId)) {
+                $kept[] = $target;
+            }
+        }
+        if ($kept === [] && $this->botApi->lastError() !== null) {
+            return null;
+        }
+        return $kept;
     }
 
     /** @param array<string,string> $candidates */
