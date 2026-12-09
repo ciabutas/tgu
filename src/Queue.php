@@ -54,11 +54,11 @@ final class Queue
 
         $sql = 'INSERT INTO jobs (
             status, source_type, source_ref, source_meta, target_peer, caption, parse_mode, kind,
-            requested_by, notice_chat_id, notice_message_id, file_path, file_name, file_size, total_bytes, mime,
+            requested_by, user_id, notice_chat_id, notice_message_id, file_path, file_name, file_size, total_bytes, mime,
             duration, width, height, max_attempts, available_at, idempotency_key, created_at, updated_at
         ) VALUES (
             :status, :source_type, :source_ref, :source_meta, :target_peer, :caption, :parse_mode, :kind,
-            :requested_by, :notice_chat_id, :notice_message_id, :file_path, :file_name, :file_size, :total_bytes, :mime,
+            :requested_by, :user_id, :notice_chat_id, :notice_message_id, :file_path, :file_name, :file_size, :total_bytes, :mime,
             :duration, :width, :height, :max_attempts, :available_at, :idempotency_key, :created_at, :updated_at
         )';
 
@@ -74,6 +74,7 @@ final class Queue
                 ':parse_mode' => (string) ($data['parse_mode'] ?? 'text'),
                 ':kind' => (string) ($data['kind'] ?? 'auto'),
                 ':requested_by' => (string) ($data['requested_by'] ?? ''),
+                ':user_id' => max(0, (int) ($data['user_id'] ?? 0)),
                 ':notice_chat_id' => isset($data['notice_chat_id']) ? (string) $data['notice_chat_id'] : null,
                 ':notice_message_id' => isset($data['notice_message_id']) ? (int) $data['notice_message_id'] : null,
                 ':file_path' => $data['file_path'] ?? null,
@@ -148,19 +149,27 @@ final class Queue
     }
 
     /** @return list<array<string,mixed>> */
-    public function list(int $limit = 50, ?string $status = null, int $offset = 0): array
+    public function list(int $limit = 50, ?string $status = null, int $offset = 0, ?int $userId = null): array
     {
         $limit = max(1, min($limit, 200));
         $offset = max(0, $offset);
+        $where = [];
+        $args = [];
         if ($status !== null && $status !== '') {
-            $stmt = $this->pdo()->prepare(
-                'SELECT * FROM jobs WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?'
-            );
-            $stmt->execute([$status, $limit, $offset]);
-        } else {
-            $stmt = $this->pdo()->prepare('SELECT * FROM jobs ORDER BY id DESC LIMIT ? OFFSET ?');
-            $stmt->execute([$limit, $offset]);
+            $where[] = 'status = ?';
+            $args[] = $status;
         }
+        if ($userId !== null) {
+            $where[] = 'user_id = ?';
+            $args[] = $userId;
+        }
+        $sql = 'SELECT * FROM jobs'
+            . ($where === [] ? '' : ' WHERE ' . implode(' AND ', $where))
+            . ' ORDER BY id DESC LIMIT ? OFFSET ?';
+        $args[] = $limit;
+        $args[] = $offset;
+        $stmt = $this->pdo()->prepare($sql);
+        $stmt->execute($args);
         return $stmt->fetchAll();
     }
 
@@ -339,22 +348,36 @@ final class Queue
         return $count;
     }
 
-    public function activeCount(): int
+    public function activeCount(?int $userId = null): int
     {
-        $stmt = $this->pdo()->query(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','starting','downloading','probing','uploading')"
-        );
+        $sql = "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','starting','downloading','probing','uploading')";
+        $args = [];
+        if ($userId !== null) {
+            $sql .= ' AND user_id = ?';
+            $args[] = $userId;
+        }
+        $stmt = $this->pdo()->prepare($sql);
+        $stmt->execute($args);
         return (int) $stmt->fetchColumn();
     }
 
     /** @return array<string,int> */
-    public function stats(): array
+    public function stats(?int $userId = null): array
     {
         $out = [
             'queued' => 0, 'starting' => 0, 'downloading' => 0, 'probing' => 0,
             'uploading' => 0, 'done' => 0, 'failed' => 0, 'canceled' => 0, 'total' => 0,
         ];
-        foreach ($this->pdo()->query('SELECT status, COUNT(*) AS n FROM jobs GROUP BY status') as $row) {
+        $sql = 'SELECT status, COUNT(*) AS n FROM jobs';
+        $args = [];
+        if ($userId !== null) {
+            $sql .= ' WHERE user_id = ?';
+            $args[] = $userId;
+        }
+        $sql .= ' GROUP BY status';
+        $stmt = $this->pdo()->prepare($sql);
+        $stmt->execute($args);
+        foreach ($stmt->fetchAll() as $row) {
             $status = (string) $row['status'];
             $count = (int) $row['n'];
             $out[$status] = $count;
@@ -442,8 +465,8 @@ final class Queue
     {
         $now = time();
         $stmt = $this->pdo()->prepare(
-            'INSERT INTO uploads (id, name, size, mime, target, caption, kind, parse_mode, chunk_size, requested_by, created_at, updated_at)
-             VALUES (:id, :name, :size, :mime, :target, :caption, :kind, :parse_mode, :chunk_size, :requested_by, :created_at, :updated_at)'
+            'INSERT INTO uploads (id, name, size, mime, target, caption, kind, parse_mode, chunk_size, requested_by, user_id, created_at, updated_at)
+             VALUES (:id, :name, :size, :mime, :target, :caption, :kind, :parse_mode, :chunk_size, :requested_by, :user_id, :created_at, :updated_at)'
         );
         $stmt->execute([
             ':id' => (string) $data['id'],
@@ -456,6 +479,7 @@ final class Queue
             ':parse_mode' => (string) ($data['parse_mode'] ?? 'text'),
             ':chunk_size' => (int) $data['chunk_size'],
             ':requested_by' => (string) ($data['requested_by'] ?? ''),
+            ':user_id' => max(0, (int) ($data['user_id'] ?? 0)),
             ':created_at' => $now,
             ':updated_at' => $now,
         ]);
@@ -536,6 +560,7 @@ final class Queue
             'caption' => (string) $job['caption'],
             'kind' => (string) $job['kind'],
             'requested_by' => (string) $job['requested_by'],
+            'user_id' => (int) ($job['user_id'] ?? 0),
             'file_name' => $job['file_name'],
             'file_size' => $job['file_size'] !== null ? (int) $job['file_size'] : null,
             'total_bytes' => (int) $job['total_bytes'],

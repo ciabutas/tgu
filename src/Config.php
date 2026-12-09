@@ -31,12 +31,14 @@ final class Config
         public readonly string $chunkDir,
         public readonly string $downloadDir,
         public readonly string $webSessionDir,
+        public readonly string $userSessionDir,
         public readonly string $defaultTarget,
         public readonly array $targetChannels,
         public readonly array $adminIds,
         public readonly string $webPassword,
         public readonly string $webPasswordHash,
         public readonly string $apiToken,
+        public readonly bool $allowTelegramSignup,
         public readonly int $maxFileBytes,
         public readonly int $chunkSize,
         public readonly int $uploadParallelChunks,
@@ -85,8 +87,9 @@ final class Config
         $chunkDir = self::stringEnv('CHUNK_DIR', $runtimeDir . '/chunks');
         $downloadDir = self::stringEnv('DOWNLOAD_DIR', $runtimeDir . '/downloads');
         $webSessionDir = self::stringEnv('WEB_SESSION_DIR', $runtimeDir . '/web-sessions');
+        $userSessionDir = self::stringEnv('USER_SESSION_DIR', $runtimeDir . '/user-sessions');
 
-        foreach ([$sessionDir, $logDir, $tmpDir, $chunkDir, $downloadDir, $webSessionDir] as $dir) {
+        foreach ([$sessionDir, $logDir, $tmpDir, $chunkDir, $downloadDir, $webSessionDir, $userSessionDir] as $dir) {
             self::ensureDir($dir);
         }
 
@@ -162,12 +165,14 @@ final class Config
             chunkDir: $chunkDir,
             downloadDir: $downloadDir,
             webSessionDir: $webSessionDir,
+            userSessionDir: $userSessionDir,
             defaultTarget: self::stringEnv('DEFAULT_TARGET', ''),
             targetChannels: $targetChannels,
             adminIds: $adminIds,
             webPassword: self::stringEnv('WEB_PASSWORD', ''),
             webPasswordHash: self::stringEnv('WEB_PASSWORD_HASH', ''),
             apiToken: self::stringEnv('API_TOKEN', ''),
+            allowTelegramSignup: self::boolEnv('ALLOW_TELEGRAM_SIGNUP', true),
             maxFileBytes: $maxFileBytes,
             chunkSize: $chunkSize,
             uploadParallelChunks: max(1, min(self::intEnv('UPLOAD_PARALLEL_CHUNKS', 8), 32)),

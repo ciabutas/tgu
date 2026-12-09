@@ -3,10 +3,14 @@
 namespace TgApp\Web;
 
 use PDO;
+use TgApp\BotApi;
 use TgApp\Config;
 use TgApp\Database;
 use TgApp\MediaProbe;
 use TgApp\Queue;
+use TgApp\TargetRegistry;
+use TgApp\TelegramLogin;
+use TgApp\Users;
 use TgApp\Util;
 
 final class App
@@ -14,13 +18,20 @@ final class App
     private PDO $pdo;
     private Queue $queue;
     private MediaProbe $probe;
+    private Users $users;
+    private BotApi $botApi;
+    private TelegramLogin $telegram;
     private string $route = '/';
+    private bool $apiMode = false;
 
     public function __construct(private Config $config, Database $db)
     {
         $this->pdo = $db->pdo();
         $this->queue = new Queue($db);
         $this->probe = new MediaProbe($config);
+        $this->users = new Users($this->pdo);
+        $this->botApi = new BotApi($config);
+        $this->telegram = new TelegramLogin($config);
     }
 
     public function run(): void
@@ -73,15 +84,21 @@ final class App
             }
 
             $this->startSession();
+            $this->validatePrincipal();
 
             if ($path === '/setup') {
                 $this->handleSetup($method);
                 return;
             }
 
+            if ($path === '/telegram') {
+                $this->handleTelegramLogin($method);
+                return;
+            }
+
             if ($path === '/') {
                 if ($this->isAuthed()) {
-                    if (!$this->telegramConfigured()) {
+                    if (!$this->telegramConfigured() && $this->isOwner()) {
                         header('Location: ' . $this->url('/setup'), true, 303);
                         exit;
                     }
@@ -89,6 +106,21 @@ final class App
                 } else {
                     $this->renderLogin();
                 }
+                return;
+            }
+
+            if ($path === '/channels') {
+                if (!$this->isAuthed()) {
+                    header('Location: ' . $this->url('/login'), true, 303);
+                    exit;
+                }
+                $this->handleChannels($method);
+                return;
+            }
+
+            if ($path === '/users') {
+                $this->requireOwnerPage();
+                $this->handleUsers($method);
                 return;
             }
 
@@ -125,8 +157,11 @@ final class App
     private function routeWebApi(string $method, string $path): void
     {
         if ($path === '/me' && $method === 'GET') {
+            $user = $this->currentUser();
             Util::json([
                 'authenticated' => true,
+                'owner' => $this->isOwner(),
+                'user' => $user === null ? null : $this->publicUser($user),
                 'csrf' => $_SESSION['csrf'] ?? null,
             ]);
         }
@@ -143,15 +178,17 @@ final class App
             $this->createUrlJob();
         }
         if (preg_match('#^/jobs/(\d+)$#', $path, $m) && $method === 'GET') {
-            $job = $this->queue->publicJob($this->queue->get((int) $m[1]));
-            $job === null ? $this->error('Job not found', 404) : Util::json(['job' => $job]);
+            $job = $this->getOwnedJob((int) $m[1]);
+            $job === null ? $this->error('Job not found', 404) : Util::json(['job' => $this->queue->publicJob($job)]);
         }
         if (preg_match('#^/jobs/(\d+)/cancel$#', $path, $m) && $method === 'POST') {
-            $ok = $this->queue->cancel((int) $m[1]);
+            $job = $this->getOwnedJob((int) $m[1]);
+            $ok = $job !== null && $this->queue->cancel((int) $job['id']);
             Util::json(['ok' => $ok], $ok ? 200 : 409);
         }
         if (preg_match('#^/jobs/(\d+)/retry$#', $path, $m) && $method === 'POST') {
-            $ok = $this->queue->retry((int) $m[1]);
+            $job = $this->getOwnedJob((int) $m[1]);
+            $ok = $job !== null && $this->queue->retry((int) $job['id']);
             Util::json(['ok' => $ok], $ok ? 200 : 409);
         }
         if ($path === '/uploads' && $method === 'POST') {
@@ -171,6 +208,7 @@ final class App
 
     private function routeApiV1(string $method, string $path): void
     {
+        $this->apiMode = true;
         $path = '/' . ltrim($path, '/');
         if ($path === '/health' && $method === 'GET') {
             $this->health(true);
@@ -232,14 +270,30 @@ final class App
             $this->error('YouTube mode requires a YouTube URL and ALLOW_YOUTUBE=true', 422);
         }
 
+        if (!$api) {
+            $scopeId = $this->currentUserId();
+            if ($scopeId === null) {
+                $this->error('unauthorized', 401);
+            }
+        } else {
+            $scopeId = 0;
+        }
+
         $target = $this->normalizeTargets($body['target'] ?? '');
-        if ($target === '') {
-            $target = $this->normalizeTargets($this->config->defaultTarget);
+        if ($scopeId === 0) {
+            if ($target === '') {
+                $target = $this->normalizeTargets($this->config->defaultTarget);
+            }
+            if ($target === '') {
+                $this->error('No target configured', 422);
+            }
+        } else {
+            if ($target === '') {
+                $this->error('Select one of your channels first', 422);
+            }
+            $target = $this->assertTargetsAllowed($target, $scopeId);
         }
-        if ($target === '') {
-            $this->error('No target configured', 422);
-        }
-        if ($this->queue->activeCount() >= $this->config->maxQueue) {
+        if ($this->queue->activeCount($scopeId === 0 ? null : $scopeId) >= $this->config->maxQueue) {
             $this->error('Queue is full', 429);
         }
 
@@ -265,6 +319,7 @@ final class App
             'kind' => $kind,
             'parse_mode' => $parseMode,
             'requested_by' => $api ? 'api' : $this->requestedBy(),
+            'user_id' => $scopeId,
             'idempotency_key' => $idempotencyKey,
         ]);
         $job = $this->queue->publicJob($this->queue->get($id));
@@ -279,15 +334,26 @@ final class App
         if ($status === '') {
             $status = null;
         }
-        $jobs = array_map(fn (array $job) => $this->queue->publicJob($job), $this->queue->list($limit, $status, $offset));
-        Util::json(['jobs' => $jobs, 'stats' => $this->queue->stats()]);
+        $userId = $this->isOwner() ? null : $this->currentUserId();
+        $jobs = array_map(fn (array $job) => $this->queue->publicJob($job), $this->queue->list($limit, $status, $offset, $userId));
+        Util::json(['jobs' => $jobs, 'stats' => $this->queue->stats($userId)]);
     }
 
     private function listTargets(): void
     {
+        if ($this->isOwner()) {
+            Util::json([
+                'targets' => $this->queue->listTargets(),
+                'default_target' => $this->normalizeTargets($this->config->defaultTarget),
+            ]);
+        }
+        $user = $this->currentUser();
+        if ($user === null) {
+            Util::json(['targets' => [], 'default_target' => '']);
+        }
         Util::json([
-            'targets' => $this->queue->listTargets(),
-            'default_target' => $this->normalizeTargets($this->config->defaultTarget),
+            'targets' => $this->users->readyTargets((int) $user['id']),
+            'default_target' => '',
         ]);
     }
 
@@ -315,8 +381,10 @@ final class App
     {
         $heartbeat = $this->queue->getMeta('daemon_heartbeat');
         $age = $heartbeat !== null ? time() - (int) $heartbeat : null;
+        $userId = $this->isOwner() ? null : $this->currentUserId();
+        $targets = $this->isOwner() ? $this->queue->listTargets() : $this->users->readyTargets((int) ($this->currentUserId() ?? 0));
         Util::json([
-            'stats' => $this->queue->stats(),
+            'stats' => $this->queue->stats($userId),
             'daemon' => [
                 'heartbeat' => $heartbeat !== null ? (int) $heartbeat : null,
                 'age' => $age,
@@ -325,10 +393,12 @@ final class App
             'config' => [
                 'max_file_bytes' => $this->config->maxFileBytes,
                 'chunk_size' => $this->config->chunkSize,
-                'default_target' => $this->config->defaultTarget,
+                'default_target' => $this->isOwner() ? $this->config->defaultTarget : '',
                 'allow_youtube' => $this->config->allowYoutube,
                 'auto_remux' => $this->config->autoRemux,
                 'auto_transcode' => $this->config->autoTranscode,
+                'owner' => $this->isOwner(),
+                'has_targets' => $targets !== [],
             ],
         ]);
     }
@@ -348,12 +418,23 @@ final class App
         if ($size > $this->config->maxFileBytes) {
             $this->error('File exceeds the configured maximum of ' . Util::formatBytes($this->config->maxFileBytes), 413);
         }
-        $target = $this->normalizeTargets($body['target'] ?? '');
-        if ($target === '') {
-            $target = $this->normalizeTargets($this->config->defaultTarget);
+        $scopeId = $api ? 0 : $this->currentUserId();
+        if ($scopeId === null) {
+            $this->error('unauthorized', 401);
         }
-        if ($target === '') {
-            $this->error('No target configured', 422);
+        $target = $this->normalizeTargets($body['target'] ?? '');
+        if ($scopeId === 0) {
+            if ($target === '') {
+                $target = $this->normalizeTargets($this->config->defaultTarget);
+            }
+            if ($target === '') {
+                $this->error('No target configured', 422);
+            }
+        } else {
+            if ($target === '') {
+                $this->error('Select one of your channels first', 422);
+            }
+            $target = $this->assertTargetsAllowed($target, $scopeId);
         }
         $caption = mb_substr(trim((string) ($body['caption'] ?? '')), 0, 1024);
         $kind = strtolower((string) ($body['kind'] ?? 'auto'));
@@ -386,6 +467,7 @@ final class App
                 'parse_mode' => $parseMode,
                 'chunk_size' => $this->config->chunkSize,
                 'requested_by' => $api ? 'api' : $this->requestedBy(),
+                'user_id' => $scopeId,
             ]);
         } catch (\Throwable $e) {
             @rmdir($dir);
@@ -403,7 +485,7 @@ final class App
     private function putChunk(string $id, int $index): void
     {
         $upload = $this->queue->getUpload($id);
-        if ($upload === null) {
+        if ($upload === null || !$this->ownsUpload($upload)) {
             $this->error('Upload not found', 404);
         }
         if ($this->isUploadExpired($upload)) {
@@ -466,7 +548,7 @@ final class App
     private function completeUpload(string $id): void
     {
         $upload = $this->queue->getUpload($id);
-        if ($upload === null) {
+        if ($upload === null || !$this->ownsUpload($upload)) {
             $this->error('Upload not found', 404);
         }
         if ($this->isUploadExpired($upload)) {
@@ -533,6 +615,7 @@ final class App
                 'kind' => (string) $upload['kind'],
                 'parse_mode' => (string) $upload['parse_mode'],
                 'requested_by' => (string) $upload['requested_by'],
+                'user_id' => (int) ($upload['user_id'] ?? 0),
                 'file_name' => (string) $upload['name'],
                 'file_size' => $size,
                 'total_bytes' => $size,
@@ -550,7 +633,7 @@ final class App
     private function deleteUpload(string $id): void
     {
         $upload = $this->queue->getUpload($id);
-        if ($upload === null) {
+        if ($upload === null || !$this->ownsUpload($upload)) {
             $this->error('Upload not found', 404);
         }
         $this->discardUpload($id);
@@ -645,9 +728,12 @@ final class App
         if ($valid) {
             session_regenerate_id(true);
             $_SESSION['auth'] = true;
+            $_SESSION['is_owner'] = true;
+            unset($_SESSION['user_id']);
             $_SESSION['auth_time'] = time();
             $_SESSION['ua_hash'] = $this->uaHash();
             $_SESSION['csrf'] = Util::randomToken(24);
+            unset($_SESSION['tg_login']);
             $this->clearLoginAttempts($ip);
             header('Location: ' . $this->url('/'), true, 303);
             exit;
@@ -700,7 +786,117 @@ final class App
         if ((int) ($_SESSION['auth_time'] ?? 0) < time() - 7 * 86400) {
             return false;
         }
-        return hash_equals((string) ($_SESSION['ua_hash'] ?? ''), $this->uaHash());
+        if (!hash_equals((string) ($_SESSION['ua_hash'] ?? ''), $this->uaHash())) {
+            return false;
+        }
+        if (($_SESSION['is_owner'] ?? true) === false) {
+            $user = $this->users->get((int) ($_SESSION['user_id'] ?? 0));
+            if ($user === null || $user['status'] !== Users::STATUS_ACTIVE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The owner/admin account is user id 0. */
+    private function isOwner(): bool
+    {
+        // The bearer-token API is an owner-level automation interface.
+        if ($this->apiMode) {
+            return true;
+        }
+        return $this->isAuthed() && ($_SESSION['is_owner'] ?? true) !== false;
+    }
+
+    /** @return array<string,mixed>|null */
+    private function getOwnedJob(int $id): ?array
+    {
+        $job = $this->queue->get($id);
+        if ($job === null) {
+            return null;
+        }
+        if (!$this->isOwner()) {
+            $userId = $this->currentUserId();
+            if ($userId === null || (int) ($job['user_id'] ?? 0) !== $userId) {
+                return null;
+            }
+        }
+        return $job;
+    }
+
+    /** @param array<string,mixed> $upload */
+    private function ownsUpload(array $upload): bool
+    {
+        if ($this->isOwner()) {
+            return true;
+        }
+        $userId = $this->currentUserId();
+        return $userId !== null && (int) ($upload['user_id'] ?? 0) === $userId;
+    }
+
+    /** @param array<string,mixed> $user */
+    private function publicUser(array $user): array
+    {
+        return [
+            'id' => (int) $user['id'],
+            'telegram_id' => (int) $user['telegram_id'],
+            'phone' => (string) $user['phone'],
+            'name' => trim((string) $user['first_name'] . ' ' . (string) $user['last_name']),
+            'username' => $user['username'],
+            'status' => (string) $user['status'],
+            'last_login_at' => $user['last_login_at'] !== null ? (int) $user['last_login_at'] : null,
+        ];
+    }
+    private function currentUser(): ?array
+    {
+        if (!$this->isAuthed() || $this->isOwner()) {
+            return null;
+        }
+        return $this->users->get((int) ($_SESSION['user_id'] ?? 0));
+    }
+
+    /** Returns 0 for the owner, the user id for Telegram accounts, or null. */
+    private function currentUserId(): ?int
+    {
+        if ($this->apiMode) {
+            return 0;
+        }
+        if (!$this->isAuthed()) {
+            return null;
+        }
+        if ($this->isOwner()) {
+            return 0;
+        }
+        $id = (int) ($_SESSION['user_id'] ?? 0);
+        return $id > 0 ? $id : null;
+    }
+
+    /**
+     * Drop the session if the account was suspended or deleted after login.
+     */
+    private function validatePrincipal(): void
+    {
+        if (($_SESSION['auth'] ?? false) !== true) {
+            return;
+        }
+        if ($this->isAuthed()) {
+            return;
+        }
+        unset($_SESSION['auth'], $_SESSION['auth_time'], $_SESSION['ua_hash'], $_SESSION['is_owner'], $_SESSION['user_id']);
+    }
+
+    private function requireOwnerPage(): void
+    {
+        if (!$this->isAuthed()) {
+            header('Location: ' . $this->url('/login'), true, 303);
+            exit;
+        }
+        if (!$this->isOwner()) {
+            http_response_code(403);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo "Forbidden\n";
+            exit;
+        }
     }
 
     private function uaHash(): string
@@ -712,6 +908,14 @@ final class App
     {
         if (!$this->isAuthed()) {
             Util::json(['error' => 'unauthorized'], 401);
+        }
+    }
+
+    private function requireOwnerApi(): void
+    {
+        $this->requireWebAuth();
+        if (!$this->isOwner()) {
+            Util::json(['error' => 'forbidden'], 403);
         }
     }
 
@@ -820,13 +1024,19 @@ final class App
         if (!$this->webPasswordConfigured()) {
             return true;
         }
-        // Otherwise setup edits require an authenticated session.
-        return $this->isAuthed();
+        // Otherwise setup edits require the owner account.
+        return $this->isOwner();
     }
 
     private function handleSetup(string $method): void
     {
         if (!$this->setupAccessAllowed()) {
+            if ($this->webPasswordConfigured() && $this->isAuthed() && !$this->isOwner()) {
+                http_response_code(403);
+                header('Content-Type: text/plain; charset=utf-8');
+                echo "Forbidden\n";
+                exit;
+            }
             if ($method === 'GET') {
                 $this->renderLogin('Sign in to continue setup.');
             }
@@ -835,11 +1045,26 @@ final class App
 
         if ($method === 'POST') {
             $this->requireCsrf();
+            $action = trim((string) ($_POST['action'] ?? 'save'));
+            if ($action === 'restart_worker') {
+                $this->requestWorkerRestart();
+                return;
+            }
             $this->saveSetup();
             return;
         }
 
         $this->renderSetup();
+    }
+
+    private function requestWorkerRestart(): void
+    {
+        if (!$this->isOwner()) {
+            $this->error('forbidden', 403);
+        }
+        $this->queue->setMeta('daemon_restart_requested', (string) time());
+        $this->queue->setMeta('daemon_restart_requested_at', (string) time());
+        $this->renderSetup([], [], 200, false, true);
     }
 
     /** @return array<string,string> */
@@ -1005,7 +1230,7 @@ final class App
         $this->renderSetup([], [], 200, true);
     }
 
-    private function renderSetup(array $errors = [], array $values = [], int $status = 200, bool $saved = false): void
+    private function renderSetup(array $errors = [], array $values = [], int $status = 200, bool $saved = false, bool $restartRequested = false): void
     {
         http_response_code($status);
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
@@ -1058,6 +1283,9 @@ HTML;
         if ($saved) {
             $savedHtml = '<p class="notice"><strong>Saved.</strong> Settings were written to <code>' . Util::e($this->config->runtimeDir . '/.env') . '</code>. The worker checks credentials automatically and should go online within about 10 seconds. If it does not, restart the worker/container and check logs.</p>';
         }
+        if ($restartRequested) {
+            $savedHtml .= '<p class="notice"><strong>Restart requested.</strong> The worker will exit after its current job/check (Docker/supervisor will restart it). If it runs as a bare process without a supervisor, start it manually.</p>';
+        }
 
         $telegramState = $this->telegramConfigured()
             ? '<span class="pill pill-ok">Telegram configured</span>'
@@ -1066,6 +1294,11 @@ HTML;
         $authActions = '';
         if ($this->isAuthed()) {
             $authActions = <<<HTML
+    <form method="post" action="{$setupUrl}">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <input type="hidden" name="action" value="restart_worker">
+      <button type="submit" class="ghost">Restart worker</button>
+    </form>
     <form method="post" action="{$logoutUrl}">
       <input type="hidden" name="_csrf" value="{$csrf}">
       <button type="submit" class="ghost">Log out</button>
@@ -1146,6 +1379,475 @@ HTML;
         exit;
     }
 
+    private function assertTargetsAllowed(string $target, int $userId): string
+    {
+        $allowed = [];
+        foreach (preg_split('/[\s,;]+/', $target) ?: [] as $item) {
+            $item = trim((string) $item);
+            if ($item === '') {
+                continue;
+            }
+            $channel = $this->users->findReadyTarget($userId, $item);
+            if ($channel === null) {
+                $this->error('Channel "' . $item . '" is not connected for this account. Open Channels and refresh/add the bot first.', 403);
+            }
+            $peer = (string) $channel['peer_id'];
+            $allowed[strtolower($peer)] = $peer;
+        }
+        if ($allowed === []) {
+            $this->error('Select at least one channel', 422);
+        }
+        return implode(', ', array_values($allowed));
+    }
+
+    private function handleTelegramLogin(string $method): void
+    {
+        if (!$this->telegramConfigured()) {
+            $this->renderLogin('Telegram is not configured yet. Ask the administrator to complete setup first.', 503);
+        }
+        $state = $_SESSION['tg_login'] ?? ['step' => 'phone'];
+        if (!$this->config->allowTelegramSignup && ($state['step'] ?? 'phone') === 'phone' && $method !== 'POST') {
+            $this->renderLogin('Telegram sign-in is disabled by the administrator.', 403);
+        }
+        if ($this->isAuthed() && !$this->isOwner()) {
+            header('Location: ' . $this->url('/'), true, 303);
+            exit;
+        }
+
+        $error = null;
+
+        if ($method === 'POST') {
+            $this->requireCsrf();
+            $action = trim((string) ($_POST['action'] ?? 'phone'));
+            try {
+                if ($action === 'phone') {
+                    if (!$this->config->allowTelegramSignup) {
+                        throw new \RuntimeException('Telegram sign-in is disabled by the administrator.');
+                    }
+                    $phone = TelegramLogin::normalizePhone((string) ($_POST['phone'] ?? ''));
+                    if ($phone === '') {
+                        throw new \RuntimeException('Enter a phone number in international format, e.g. +37060000000.');
+                    }
+                    $session = is_string($state['session'] ?? null) ? $state['session'] : $this->telegram->newSessionName();
+                    $this->telegram->sendCode($session, $phone);
+                    $state = ['step' => 'code', 'session' => $session, 'phone' => $phone];
+                } elseif ($action === 'code') {
+                    $session = (string) ($state['session'] ?? '');
+                    $code = preg_replace('/\s+/', '', trim((string) ($_POST['code'] ?? ''))) ?? '';
+                    if ($session === '' || $code === '') {
+                        throw new \RuntimeException('Enter the login code you received in Telegram.');
+                    }
+                    $result = $this->telegram->submitCode($session, $code);
+                    $apiState = (int) ($result['state'] ?? $this->telegram->state($session));
+                    if ($apiState === \danog\MadelineProto\API::WAITING_PASSWORD) {
+                        $state['step'] = 'password';
+                    } elseif ($apiState === \danog\MadelineProto\API::WAITING_SIGNUP) {
+                        $state['step'] = 'signup';
+                    } elseif ($apiState === \danog\MadelineProto\API::LOGGED_IN) {
+                        $this->finishTelegramLogin($session);
+                        return;
+                    } else {
+                        $state['step'] = 'code';
+                        $error = 'Telegram needs another step. Please try again.';
+                    }
+                } elseif ($action === 'password') {
+                    $session = (string) ($state['session'] ?? '');
+                    $password = (string) ($_POST['password'] ?? '');
+                    if ($session === '' || $password === '') {
+                        throw new \RuntimeException('Enter your Telegram 2FA password.');
+                    }
+                    $result = $this->telegram->submitPassword($session, $password);
+                    $apiState = (int) ($result['state'] ?? $this->telegram->state($session));
+                    if ($apiState === \danog\MadelineProto\API::LOGGED_IN) {
+                        $this->finishTelegramLogin($session);
+                        return;
+                    }
+                    $state['step'] = 'password';
+                    $error = 'Password was not accepted. Try again.';
+                } elseif ($action === 'signup') {
+                    $session = (string) ($state['session'] ?? '');
+                    $first = trim((string) ($_POST['first_name'] ?? ''));
+                    $last = trim((string) ($_POST['last_name'] ?? ''));
+                    if ($session === '' || $first === '') {
+                        throw new \RuntimeException('First name is required.');
+                    }
+                    $this->telegram->submitSignup($session, $first, $last);
+                    $this->finishTelegramLogin($session);
+                    return;
+                } elseif ($action === 'cancel') {
+                    unset($_SESSION['tg_login']);
+                    header('Location: ' . $this->url('/login'), true, 303);
+                    exit;
+                }
+            } catch (\Throwable $e) {
+                $error = $e->getMessage();
+            }
+        }
+
+        $_SESSION['tg_login'] = $state;
+        $this->renderTelegramLogin($state, $error);
+    }
+
+    private function finishTelegramLogin(string $session): void
+    {
+        $self = $this->telegram->self($session);
+        $telegramId = (int) ($self['id'] ?? 0);
+        if ($telegramId <= 0) {
+            throw new \RuntimeException('Could not determine Telegram account ID.');
+        }
+        $sessionPath = $this->telegram->sessionPath($session);
+        $user = $this->users->findByTelegramId($telegramId);
+        $isNew = false;
+        if ($user === null) {
+            $id = $this->users->create($telegramId, $self, $sessionPath);
+            $user = $this->users->get($id);
+            $isNew = true;
+        } else {
+            $this->users->updateProfile((int) $user['id'], $self, $sessionPath);
+            $user = $this->users->get((int) $user['id']);
+        }
+        if ($user === null) {
+            throw new \RuntimeException('Could not create the web account.');
+        }
+        $this->users->touchLogin((int) $user['id']);
+
+        unset($_SESSION['tg_login']);
+        if ((string) $user['status'] !== Users::STATUS_ACTIVE) {
+            $_SESSION = [];
+            session_regenerate_id(true);
+            $_SESSION['csrf'] = Util::randomToken(24);
+            $msg = $isNew
+                ? 'Your Telegram account was registered. An administrator must approve it before you can use the uploader.'
+                : 'This account is not active. Ask the administrator to approve or unsuspend it.';
+            $this->renderLogin($msg, 403);
+            return;
+        }
+
+        session_regenerate_id(true);
+        $_SESSION['auth'] = true;
+        $_SESSION['is_owner'] = false;
+        $_SESSION['user_id'] = (int) $user['id'];
+        $_SESSION['auth_time'] = time();
+        $_SESSION['ua_hash'] = $this->uaHash();
+        $_SESSION['csrf'] = Util::randomToken(24);
+        header('Location: ' . $this->url('/channels'), true, 303);
+        exit;
+    }
+
+    private function renderTelegramLogin(array $state, ?string $error = null): void
+    {
+        http_response_code($error !== null ? 422 : 200);
+        $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
+        $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
+        $actionUrl = htmlspecialchars($this->url('/telegram'), ENT_QUOTES);
+        $loginUrl = htmlspecialchars($this->url('/login'), ENT_QUOTES);
+        $step = (string) ($state['step'] ?? 'phone');
+        $phone = Util::e((string) ($state['phone'] ?? ''));
+        $errorHtml = $error ? '<p class="error">' . Util::e($error) . '</p>' : '';
+        $body = '';
+        if ($step === 'code') {
+            $body = <<<HTML
+  <p class="muted">We sent a login code to {$phone}. Enter it below.</p>
+  <label>Login code
+    <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+  </label>
+  <input type="hidden" name="action" value="code">
+  <button type="submit">Verify code</button>
+HTML;
+        } elseif ($step === 'password') {
+            $body = <<<HTML
+  <p class="muted">This Telegram account has two-step verification enabled. Enter your Telegram password.</p>
+  <label>2FA password
+    <input type="password" name="password" autocomplete="current-password" required autofocus>
+  </label>
+  <input type="hidden" name="action" value="password">
+  <button type="submit">Verify password</button>
+HTML;
+        } elseif ($step === 'signup') {
+            $body = <<<HTML
+  <p class="muted">This phone number is not registered on Telegram yet. Enter a name to create the account.</p>
+  <label>First name
+    <input type="text" name="first_name" required autofocus>
+  </label>
+  <label>Last name (optional)
+    <input type="text" name="last_name">
+  </label>
+  <input type="hidden" name="action" value="signup">
+  <button type="submit">Create account</button>
+HTML;
+        } else {
+            $body = <<<HTML
+  <p class="muted">Sign in with your Telegram phone number. After approval by the administrator, you'll be able to upload to channels where you are an admin.</p>
+  <label>Phone number
+    <input type="tel" name="phone" value="{$phone}" placeholder="+37060000000" autocomplete="tel" required autofocus>
+  </label>
+  <input type="hidden" name="action" value="phone">
+  <button type="submit">Send code</button>
+HTML;
+        }
+        header('Content-Type: text/html; charset=utf-8');
+        echo <<<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TG Uploader · Telegram sign-in</title>
+<link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="login-page">
+<main class="login-card setup-card">
+  <h1>Telegram sign-in</h1>
+  {$errorHtml}
+  <form method="post" action="{$actionUrl}" autocomplete="off">
+    <input type="hidden" name="_csrf" value="{$csrf}">
+    {$body}
+  </form>
+  <form method="post" action="{$actionUrl}" class="mt-12">
+    <input type="hidden" name="_csrf" value="{$csrf}">
+    <input type="hidden" name="action" value="cancel">
+    <div class="row">
+      <button type="submit" class="ghost">Start over</button>
+      <a class="button ghost" href="{$loginUrl}">Back to login</a>
+    </div>
+  </form>
+</main>
+</body>
+</html>
+HTML;
+        exit;
+    }
+
+    private function handleChannels(string $method): void
+    {
+        if ($this->isOwner()) {
+            header('Location: ' . $this->url('/setup'), true, 303);
+            exit;
+        }
+        $user = $this->currentUser();
+        if ($user === null) {
+            header('Location: ' . $this->url('/login'), true, 303);
+            exit;
+        }
+        $error = null;
+        $notice = null;
+        if ($method === 'POST') {
+            $this->requireCsrf();
+            $action = (string) ($_POST['action'] ?? 'refresh');
+            if ($action === 'refresh') {
+                try {
+                    $count = $this->refreshUserChannels($user);
+                    $notice = "Found {$count} channel(s) where you are an admin.";
+                    if ($this->botApi->botId() === null) {
+                        $notice .= ' Could not verify bot admin status: ' . ($this->botApi->lastError() ?? 'unknown error') . '.';
+                    }
+                } catch (\Throwable $e) {
+                    $error = $e->getMessage();
+                }
+            }
+        }
+        $this->renderChannels($user, $error, $notice);
+    }
+
+    /** @param array<string,mixed> $user */
+    private function refreshUserChannels(array $user): int
+    {
+        $sessionPath = (string) $user['session_path'];
+        $sessionName = basename($sessionPath);
+        if (str_ends_with($sessionName, '.madeline')) {
+            $sessionName = substr($sessionName, 0, -strlen('.madeline'));
+        }
+        // MadelineProto v8 stores sessions as directories (*.madeline), not single files.
+        if ($sessionName === '' || (!is_dir($sessionPath) && !is_file($sessionPath))) {
+            throw new \RuntimeException('Telegram session not found. Sign in with Telegram again.');
+        }
+        $adminChannels = $this->telegram->listAdminChannels($sessionName);
+        $botId = $this->botApi->botId();
+        $channels = [];
+        foreach ($adminChannels as $channel) {
+            $status = Users::CHANNEL_NEEDS_BOT;
+            if ($botId !== null) {
+                $status = $this->botApi->isBotAdmin($channel['peer_id'], $botId) ? Users::CHANNEL_READY : Users::CHANNEL_NEEDS_BOT;
+            }
+            $channels[] = $channel + ['status' => $status];
+        }
+        $this->users->replaceChannels((int) $user['id'], $channels);
+        return count($channels);
+    }
+
+    /** @param array<string,mixed> $user */
+    private function renderChannels(array $user, ?string $error = null, ?string $notice = null): void
+    {
+        $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
+        $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
+        $url = htmlspecialchars($this->url('/channels'), ENT_QUOTES);
+        $dash = htmlspecialchars($this->url('/'), ENT_QUOTES);
+        $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
+        $channels = $this->users->listChannels((int) $user['id']);
+        $bot = $this->botApi->getMe();
+        $botName = $bot !== null ? '@' . (string) ($bot['username'] ?? 'bot') : 'the bot';
+        $rows = '';
+        foreach ($channels as $ch) {
+            $title = Util::e((string) $ch['title']);
+            $username = Util::e((string) ($ch['username'] ?? ''));
+            $peer = Util::e((string) $ch['peer_id']);
+            $status = (string) $ch['status'] === Users::CHANNEL_READY
+                ? '<span class="pill pill-ok">ready</span>'
+                : '<span class="pill pill-bad">add bot as admin</span>';
+            $rows .= "<tr><td>{$title}<div class=\"muted\">{$username}</div></td><td><code>{$peer}</code></td><td>{$status}</td></tr>";
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="3" class="muted">No channels found yet. Click “Refresh channels”.</td></tr>';
+        }
+        $errorHtml = $error ? '<p class="error">' . Util::e($error) . '</p>' : '';
+        $noticeHtml = $notice ? '<p class="notice">' . Util::e($notice) . '</p>' : '';
+        header('Content-Type: text/html; charset=utf-8');
+        echo <<<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TG Uploader · Channels</title>
+<link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="login-page">
+<main class="login-card setup-card setup-wide">
+  <div class="setup-head">
+    <div>
+      <h1>Your channels</h1>
+      <p class="muted">Channels where you are a Telegram admin. Add {$botName} as an admin to a channel, then refresh.</p>
+    </div>
+    <a class="button ghost" href="{$dash}">Dashboard</a>
+  </div>
+  {$noticeHtml}{$errorHtml}
+  <form method="post" action="{$url}">
+    <input type="hidden" name="_csrf" value="{$csrf}">
+    <input type="hidden" name="action" value="refresh">
+    <div class="row">
+      <button type="submit">Refresh channels</button>
+    </div>
+  </form>
+  <div class="table-wrap mt-16">
+    <table>
+      <thead><tr><th>Channel</th><th>ID</th><th>Status</th></tr></thead>
+      <tbody>{$rows}</tbody>
+    </table>
+  </div>
+  <div class="setup-actions">
+    <form method="post" action="{$logoutUrl}">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <button type="submit" class="ghost">Log out</button>
+    </form>
+  </div>
+</main>
+</body>
+</html>
+HTML;
+        exit;
+    }
+
+    private function handleUsers(string $method): void
+    {
+        $error = null;
+        $notice = null;
+        if ($method === 'POST') {
+            $this->requireCsrf();
+            $action = (string) ($_POST['action'] ?? '');
+            $id = (int) ($_POST['user_id'] ?? 0);
+            $user = $id > 0 ? $this->users->get($id) : null;
+            if ($user === null) {
+                $error = 'User not found.';
+            } else {
+                try {
+                    if ($action === 'approve') {
+                        $this->users->setStatus($id, Users::STATUS_ACTIVE);
+                        $notice = 'User approved.';
+                    } elseif ($action === 'suspend') {
+                        $this->users->setStatus($id, Users::STATUS_SUSPENDED);
+                        $notice = 'User suspended.';
+                    } elseif ($action === 'delete') {
+                        $this->users->delete($id);
+                        $notice = 'User deleted.';
+                    }
+                } catch (\Throwable $e) {
+                    $error = $e->getMessage();
+                }
+            }
+        }
+        $this->renderUsers($error, $notice);
+    }
+
+    private function renderUsers(?string $error = null, ?string $notice = null): void
+    {
+        $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
+        $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
+        $url = htmlspecialchars($this->url('/users'), ENT_QUOTES);
+        $dash = htmlspecialchars($this->url('/'), ENT_QUOTES);
+        $rows = '';
+        foreach ($this->users->list() as $u) {
+            $id = (int) $u['id'];
+            $name = Util::e(trim((string) $u['first_name'] . ' ' . (string) $u['last_name']) ?: ('#' . $u['telegram_id']));
+            $uname = Util::e((string) ($u['username'] ?? ''));
+            $phone = Util::e((string) $u['phone']);
+            $status = Util::e((string) $u['status']);
+            $statusPill = match ((string) $u['status']) {
+                Users::STATUS_ACTIVE => '<span class="pill pill-ok">active</span>',
+                Users::STATUS_PENDING => '<span class="pill pill-muted">pending</span>',
+                default => '<span class="pill pill-bad">suspended</span>',
+            };
+            $actions = '';
+            if ((string) $u['status'] !== Users::STATUS_ACTIVE) {
+                $actions .= '<button type="submit" name="action" value="approve" class="btn-sm">Approve</button>';
+            }
+            if ((string) $u['status'] !== Users::STATUS_SUSPENDED) {
+                $actions .= '<button type="submit" name="action" value="suspend" class="ghost btn-sm">Suspend</button>';
+            }
+            $actions .= '<button type="submit" name="action" value="delete" class="ghost btn-sm">Delete</button>';
+            $rows .= "<tr><td>{$name}<div class=\"muted\">{$uname} {$phone}</div></td><td>{$statusPill}</td><td><form method=\"post\" action=\"{$url}\" class=\"actions-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{$csrf}\"><input type=\"hidden\" name=\"user_id\" value=\"{$id}\">{$actions}</form></td></tr>";
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="3" class="muted">No Telegram users yet.</td></tr>';
+        }
+        $errorHtml = $error ? '<p class="error">' . Util::e($error) . '</p>' : '';
+        $noticeHtml = $notice ? '<p class="notice">' . Util::e($notice) . '</p>' : '';
+        $signup = $this->config->allowTelegramSignup ? 'enabled' : 'disabled';
+        header('Content-Type: text/html; charset=utf-8');
+        echo <<<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TG Uploader · Users</title>
+<link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="login-page">
+<main class="login-card setup-card setup-wide-xl">
+  <div class="setup-head">
+    <div>
+      <h1>User management</h1>
+      <p class="muted">Telegram sign-in is {$signup}. New users are suspended until approved.</p>
+    </div>
+    <a class="button ghost" href="{$dash}">Dashboard</a>
+  </div>
+  {$noticeHtml}{$errorHtml}
+  <div class="table-wrap">
+    <table class="users-table">
+      <thead><tr><th>User</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>{$rows}</tbody>
+    </table>
+  </div>
+</main>
+</body>
+</html>
+HTML;
+        exit;
+    }
+
     private function renderLogin(?string $error = null, int $status = 200): void
     {
         http_response_code($status);
@@ -1160,6 +1862,10 @@ HTML;
         } elseif (!$this->telegramConfigured()) {
             $setupHtml = '<p class="muted">Telegram is not configured yet. Sign in, then complete <a href="' . $setupUrl . '">setup</a>.</p>';
         }
+        $tgLoginUrl = htmlspecialchars($this->url('/telegram'), ENT_QUOTES);
+        $tgLink = ($this->config->allowTelegramSignup && $this->telegramConfigured())
+            ? '<p class="muted mt-14">Or <a href="' . $tgLoginUrl . '">sign in with Telegram</a> to upload to your own channels (requires admin approval).</p>'
+            : '';
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -1184,6 +1890,7 @@ HTML;
     </label>
     <button type="submit">Sign in</button>
   </form>
+  {$tgLink}
 </main>
 </body>
 </html>
@@ -1197,9 +1904,25 @@ HTML;
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
         $setupUrl = htmlspecialchars($this->url('/setup'), ENT_QUOTES);
-        $defaultTarget = htmlspecialchars($this->config->defaultTarget, ENT_QUOTES);
+        $usersUrl = htmlspecialchars($this->url('/users'), ENT_QUOTES);
+        $channelsUrl = htmlspecialchars($this->url('/channels'), ENT_QUOTES);
+        $isOwner = $this->isOwner();
+        $defaultTarget = htmlspecialchars($isOwner ? $this->config->defaultTarget : '', ENT_QUOTES);
         $maxBytes = $this->config->maxFileBytes;
         $chunkSize = $this->config->chunkSize;
+        $user = $this->currentUser();
+        $who = $isOwner ? 'Owner' : Util::e(trim((string) ($user['first_name'] ?? '') . ' ' . (string) ($user['last_name'] ?? '')) ?: 'Telegram user');
+        $nav = $isOwner
+            ? '<a class="button ghost" href="' . $setupUrl . '">Setup</a><a class="button ghost" href="' . $usersUrl . '">Users</a>'
+            : '<a class="button ghost" href="' . $channelsUrl . '">My channels</a>';
+        $targetHint = $isOwner
+            ? 'Select one or more channels. Leave all unchecked to use the configured default target.'
+            : 'Select one or more of your approved channels. Add the bot as admin in Telegram, then refresh My channels.';
+        $manualTarget = $isOwner
+            ? '<label>Additional target(s)
+      <input type="text" id="targetInput" placeholder="@channel, -100… (comma separated)" value="' . $defaultTarget . '">
+    </label>'
+            : '<input type="hidden" id="targetInput" value="">';
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -1224,7 +1947,8 @@ HTML;
   </div>
   <div class="topbar-right">
     <span id="daemonStatus" class="pill pill-muted">checking daemon…</span>
-    <a class="button ghost" href="{$setupUrl}">Setup</a>
+    <span class="pill pill-muted">{$who}</span>
+    {$nav}
     <form method="post" action="{$logoutUrl}">
       <input type="hidden" name="_csrf" value="{$csrf}">
       <button type="submit" class="ghost">Log out</button>
@@ -1243,11 +1967,9 @@ HTML;
 
   <section class="panel destinations">
     <h2>Destinations</h2>
-    <p class="muted">Select one or more channels. Leave all unchecked to use the configured default target.</p>
+    <p class="muted">{$targetHint}</p>
     <div id="targetPicker" class="target-options" hidden></div>
-    <label>Additional target(s)
-      <input type="text" id="targetInput" placeholder="@channel, -100… (comma separated)" value="{$defaultTarget}">
-    </label>
+    {$manualTarget}
   </section>
 
   <div class="grid">

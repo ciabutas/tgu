@@ -35,7 +35,7 @@ final class Database
     private function migrate(): void
     {
         $version = (int) $this->pdo->query('PRAGMA user_version')->fetchColumn();
-        if ($version >= 3) {
+        if ($version >= 4) {
             return;
         }
 
@@ -144,6 +144,53 @@ CREATE TABLE IF NOT EXISTS targets (
 SQL);
         }
 
-        $this->pdo->exec('PRAGMA user_version = 3');
+        if ($version < 4) {
+            $this->pdo->exec(<<<'SQL'
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_id INTEGER NOT NULL UNIQUE,
+    phone TEXT NOT NULL DEFAULT '',
+    first_name TEXT NOT NULL DEFAULT '',
+    last_name TEXT NOT NULL DEFAULT '',
+    username TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    session_path TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_login_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
+
+CREATE TABLE IF NOT EXISTS user_channels (
+    user_id INTEGER NOT NULL,
+    peer_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    username TEXT,
+    status TEXT NOT NULL DEFAULT 'needs_bot',
+    checked_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, peer_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_channels_user ON user_channels(user_id, status);
+SQL);
+
+            foreach (['jobs', 'uploads'] as $table) {
+                $hasUser = false;
+                foreach ($this->pdo->query("PRAGMA table_info({$table})")->fetchAll() as $column) {
+                    if (($column['name'] ?? '') === 'user_id') {
+                        $hasUser = true;
+                        break;
+                    }
+                }
+                if (!$hasUser) {
+                    $this->pdo->exec("ALTER TABLE {$table} ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0");
+                }
+            }
+            $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at)');
+        }
+
+        $this->pdo->exec('PRAGMA user_version = 4');
     }
 }

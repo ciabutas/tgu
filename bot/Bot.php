@@ -77,9 +77,10 @@ final class Bot extends SimpleEventHandler
         $this->init();
         $command = $message->command;
         if (!$this->isAdmin($message->senderId)) {
+            // Only respond to explicit commands; ignore random channel/group messages.
             if ($command === 'id') {
                 $message->reply("chat_id: {$message->chatId}\nsender_id: {$message->senderId}");
-            } else {
+            } elseif ($command !== null && $command !== '') {
                 $message->reply(
                     "⛔ Not authorized.\nYour user ID: {$message->senderId}\n"
                     . 'Add it to ADMIN_IDS in the app .env file.'
@@ -398,6 +399,15 @@ final class Bot extends SimpleEventHandler
         try {
             $now = time();
             $this->queue->setMeta('daemon_heartbeat', (string) $now);
+
+            $restart = $this->queue->getMeta('daemon_restart_requested');
+            if ($restart !== null && $restart !== '' && empty($this->running)) {
+                $this->queue->setMeta('daemon_restart_requested', '');
+                $this->queue->setMeta('daemon_restart_requested_at', '');
+                $this->log('restart requested from web UI; exiting');
+                // Docker/supervisor should restart the process. For bare php processes it will stop.
+                exit(0);
+            }
             if ($now - $this->lastRecover >= 60) {
                 $this->lastRecover = $now;
                 $this->queue->recoverStale(300);
