@@ -32,6 +32,7 @@ final class Bot extends SimpleEventHandler
     private int $lastRecover = 0;
     private int $lastPrune = 0;
     private int $lastWatch = 0;
+    private bool $stopping = false;
 
     /** @return list<class-string> */
     public static function getPlugins(): array
@@ -59,6 +60,10 @@ final class Bot extends SimpleEventHandler
             }
             $this->queue->setMeta('daemon_heartbeat', (string) time());
             $this->queue->setMeta('daemon_pid', (string) getmypid());
+            // A restart request made while the daemon was down is stale: ignore it.
+            $this->queue->setMeta('daemon_restart_requested', '');
+            $this->queue->setMeta('daemon_restart_requested_at', '');
+            $this->interceptSignals();
             try {
                 $targets = $this->refreshKnownTargets();
                 $this->log('known targets refreshed: ' . count($targets));
@@ -402,11 +407,10 @@ final class Bot extends SimpleEventHandler
 
             $restart = $this->queue->getMeta('daemon_restart_requested');
             if ($restart !== null && $restart !== '' && empty($this->running)) {
+                $this->requestStop('restart requested from web UI');
                 $this->queue->setMeta('daemon_restart_requested', '');
                 $this->queue->setMeta('daemon_restart_requested_at', '');
-                $this->log('restart requested from web UI; exiting');
-                // Docker/supervisor should restart the process. For bare php processes it will stop.
-                exit(0);
+                return;
             }
             if ($now - $this->lastRecover >= 60) {
                 $this->lastRecover = $now;
@@ -600,6 +604,60 @@ final class Bot extends SimpleEventHandler
                 $this->log('watch: could not write state file: ' . $e->getMessage());
                 return;
             }
+        }
+    }
+
+    /**
+     * Stop the update loop cleanly on SIGTERM (systemd stop) and SIGINT (Ctrl-C).
+     *
+     * MadelineProto answers these signals by throwing SignalException out of the
+     * event loop. That ends the run before the loop is resumed, and the session
+     * serializer then fails at shutdown. Catch the signal here and stop the loop
+     * in the normal way, so the session is saved before the process ends.
+     */
+    private function interceptSignals(): void
+    {
+        if (!\function_exists('pcntl_signal')) {
+            // PHP builds without pcntl cannot receive signals: SIGTERM and Ctrl-C kill the process.
+            $this->log('pcntl is missing: SIGTERM and Ctrl-C cannot stop the update loop cleanly');
+            return;
+        }
+        $previous = \Revolt\EventLoop::getErrorHandler();
+        \Revolt\EventLoop::setErrorHandler(function (\Throwable $e) use ($previous): void {
+            $inner = $e instanceof \Revolt\EventLoop\UncaughtThrowable && $e->getPrevious() !== null
+                ? $e->getPrevious()
+                : $e;
+            if ($inner instanceof \Amp\SignalException) {
+                $reason = trim($inner->getMessage());
+                $reason = $reason !== '' ? $reason : 'termination signal received';
+                // Queue it: this handler runs in the loop's error fiber, where no await is allowed.
+                \Revolt\EventLoop::queue(fn () => $this->requestStop($reason));
+                return;
+            }
+            if ($previous !== null) {
+                $previous($e);
+                return;
+            }
+            throw $e;
+        });
+    }
+
+    /**
+     * End the update loop cleanly. Never call exit() from a handler fiber.
+     */
+    private function requestStop(string $reason): void
+    {
+        if ($this->stopping) {
+            return;
+        }
+        $this->stopping = true;
+        $this->log($reason . '; stopping update loop');
+        try {
+            // Lets startAndLoopBot() return, then MadelineProto serializes the session.
+            $this->stop();
+        } catch (\Throwable $e) {
+            $this->stopping = false;
+            $this->log('could not stop the update loop: ' . $e->getMessage());
         }
     }
 

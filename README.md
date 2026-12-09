@@ -143,8 +143,25 @@ GitHub Actions workflow. No local build is required.
 
 1. In CasaOS open **App Store → Custom Install → Import Docker Compose** and paste
    [`deploy/casaos-compose.yml`](deploy/casaos-compose.yml).
-2. (Recommended) Set `WEB_PASSWORD` in the app's environment variables.
+2. (Recommended) Set `WEB_PASSWORD` in the **web** service environment variables.
+   The worker does not use it; its settings are only `PUID` and `PGID`.
 3. Start/install the app.
+
+Keep `PUID` and `PGID` the same in both services. They must match, because both
+containers write to the same `/data` folder. The compose file does not set
+`TGAPP_RUNTIME`; the image always uses `/data`.
+
+A new image does not replace a running CasaOS app by itself. To get a new build:
+
+```bash
+docker pull ghcr.io/ciabutas/tgu:latest
+docker rm -f tg-uploader-web tg-uploader-worker
+```
+
+Then open the app in CasaOS and press Start (or install it again with the same
+compose file). The data stays in `/DATA/AppData/tg-uploader/data`. To check what
+the container runs, compare `docker inspect -f '{{.Image}}' tg-uploader-worker`
+with the digest shown at the end of the GitHub Actions run.
 4. Open `http://<casaos-ip>:8035/tg/` and sign in (use the password you set, or the generated one
    from `/DATA/AppData/tg-uploader/data/SECRETS.txt`).
 5. The web UI will open the **Setup** wizard. Enter:

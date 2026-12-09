@@ -20,6 +20,9 @@ umask(0077);
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
+$runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: Config::homeDir() . '/.tgapp'), '/');
+$logDir = rtrim((string) (getenv('LOG_DIR') ?: $runtime . '/logs'), '/');
+
 try {
     $config = Config::instance();
     $config->requireTelegram();
@@ -35,6 +38,12 @@ try {
     if ($config->adminIds === []) {
         fwrite(STDERR, "WARNING: ADMIN_IDS is empty; the bot will reject all users.\n");
     }
+
+    // MadelineProto builds a default logger in some cleanup paths and writes it to
+    // Magic::$script_cwd. That path is the read-only app directory in Docker, so
+    // point the fallback at the writable log directory instead.
+    \danog\MadelineProto\Magic::start(light: true);
+    \danog\MadelineProto\Magic::$script_cwd = $config->logDir;
 
     $settings = new Settings();
     $settings->getAppInfo()
@@ -58,14 +67,26 @@ try {
     @file_put_contents($config->logDir . '/daemon.log', $line, FILE_APPEND | LOCK_EX);
     @chmod($config->logDir . '/daemon.log', 0600);
 
+    // Returns when the update loop is stopped. That happens on a restart request from
+    // the web UI, and on SIGTERM/SIGINT (systemd stop, Ctrl-C), which Bot handles in
+    // onStart so MadelineProto can save the session before the process ends.
+    // The supervisor (systemd or Docker) starts a fresh process.
     Bot::startAndLoopBot($config->sessionPath, $config->botToken, $settings);
+
+    $line = '[' . date('c') . "] daemon loop stopped (pid " . getmypid() . ")\n";
+    @file_put_contents($config->logDir . '/daemon.log', $line, FILE_APPEND | LOCK_EX);
+} catch (\Amp\SignalException $e) {
+    // SIGTERM/SIGINT arrived before the update loop was running: not an error.
+    $line = '[' . date('c') . '] daemon stopped (' . $e->getMessage() . ")\n";
+    @file_put_contents($logDir . '/daemon.log', $line, FILE_APPEND | LOCK_EX);
+    fwrite(STDERR, $line);
+    exit(0);
 } catch (\Throwable $e) {
-    $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: \TgApp\Config::homeDir() . '/.tgapp'), '/');
-    $logDir = rtrim((string) (getenv('LOG_DIR') ?: $runtime . '/logs'), '/');
     if (!is_dir($logDir)) {
         @mkdir($logDir, 0700, true);
     }
-    $message = '[' . date('c') . '] daemon fatal: ' . $e::class . ': ' . $e->getMessage() . "\n";
+    $message = '[' . date('c') . '] daemon fatal: ' . $e::class . ': ' . $e->getMessage()
+        . "\n" . $e->getTraceAsString() . "\n";
     @file_put_contents($logDir . '/daemon.log', $message, FILE_APPEND | LOCK_EX);
     fwrite(STDERR, $message);
     exit(1);

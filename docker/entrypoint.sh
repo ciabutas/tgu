@@ -65,6 +65,11 @@ if [ "$(id -u)" = "0" ]; then
     [ ! -f "$RUNTIME/SECRETS.txt" ] || chmod 0600 "$RUNTIME/SECRETS.txt"
 fi
 
+# MadelineProto can build a default logger that writes MadelineProto.log to the
+# app directory, for example in its internal cleanup path. That directory is
+# read-only for the app user, so link the name to the writable log directory.
+ln -sfn "$RUNTIME/logs/MadelineProto.log" "$APP_DIR/MadelineProto.log" 2>/dev/null || true
+
 if [ ! -f "$RUNTIME/.env" ]; then
     exec 9>"$RUNTIME/.setup.lock"
     flock 9

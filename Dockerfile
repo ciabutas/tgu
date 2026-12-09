@@ -48,9 +48,10 @@ RUN apt-get update \
         python3 \
         sqlite3 \
         supervisor \
-    && docker-php-ext-install gmp \
+    && docker-php-ext-install gmp pcntl \
     && rm -rf /var/lib/apt/lists/* \
     && php -m | grep -qx pdo_sqlite \
+    && php -m | grep -qx pcntl \
     && php -m | grep -qx sqlite3 \
     && php -m | grep -qx mbstring \
     && php -m | grep -qx curl \

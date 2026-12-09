@@ -164,6 +164,20 @@ if ($config->watchDirs !== []) {
     }
 }
 
+if (\function_exists('pcntl_signal')) {
+    $ok('pcntl is available: SIGTERM and Ctrl-C stop the daemon cleanly');
+} else {
+    $warning('pcntl is missing: SIGTERM and Ctrl-C kill the daemon at once, so the session may not be saved');
+}
+
+// MadelineProto can fall back to <app dir>/MadelineProto.log, which is read-only in
+// Docker unless the entrypoint linked it to the log directory.
+if (is_link($config->appPath() . '/MadelineProto.log') || is_writable($config->appPath())) {
+    $ok('MadelineProto fallback log can be written');
+} else {
+    $warning('the app directory is read-only and MadelineProto.log is not linked; the daemon may fail with "Permission denied"');
+}
+
 if ($config->maxFileBytes > 2 * 1024 * 1024 * 1024) {
     $warning('MAX_FILE_BYTES is above the 2 GB MTProto bot ceiling');
 }

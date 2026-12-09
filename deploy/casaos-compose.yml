@@ -1,7 +1,6 @@
 name: tg-uploader
 services:
   web:
-    cpu_shares: 90
     command:
       - web
     container_name: tg-uploader-web
@@ -12,9 +11,7 @@ services:
     environment:
       - PGID=1000
       - PUID=1000
-      - TGAPP_RUNTIME=/data
       - WEB_PASSWORD=${WEB_PASSWORD:-}
-    hostname: tg-uploader-web
     init: true
     healthcheck:
       test:
@@ -25,8 +22,6 @@ services:
       retries: 3
       start_period: 30s
     image: ghcr.io/ciabutas/tgu:latest
-    labels:
-      icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
     ports:
       - target: 80
         published: "8035"
@@ -42,9 +37,6 @@ services:
         target: /data
     x-casaos:
       envs:
-        - container: TGAPP_RUNTIME
-          description:
-            en_us: Runtime data directory inside the container.
         - container: WEB_PASSWORD
           description:
             en_us: Web panel login password (optional; overrides WEB_PASSWORD_HASH).
@@ -63,7 +55,6 @@ services:
           description:
             en_us: Persistent runtime data (.env, session, SQLite DB, logs, uploads).
   worker:
-    cpu_shares: 90
     command:
       - worker
     container_name: tg-uploader-worker
@@ -77,13 +68,8 @@ services:
     environment:
       - PGID=1000
       - PUID=1000
-      - TGAPP_RUNTIME=/data
-      - WEB_PASSWORD=${WEB_PASSWORD:-}
-    hostname: tg-uploader-worker
-    image: ghcr.io/ciabutas/tgu:latest
     init: true
-    labels:
-      icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
+    image: ghcr.io/ciabutas/tgu:latest
     restart: unless-stopped
     stop_grace_period: 30s
     ulimits:
@@ -96,12 +82,12 @@ services:
         target: /data
     x-casaos:
       envs:
-        - container: TGAPP_RUNTIME
+        - container: PUID
           description:
-            en_us: Runtime data directory inside the container.
-        - container: WEB_PASSWORD
+            en_us: User ID that owns /data files (must match the web service).
+        - container: PGID
           description:
-            en_us: Web panel login password (optional; overrides WEB_PASSWORD_HASH).
+            en_us: Group ID that owns /data files (must match the web service).
       volumes:
         - container: /data
           description:
@@ -119,18 +105,12 @@ x-casaos:
       wizard (API_ID/API_HASH/BOT_TOKEN/ADMIN_IDS). No manual .env editing needed.
       Stop any host daemon using the same bot token before starting the worker.
   developer: tg-uploader
-  hostname: ""
   icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
   index: /tg/
-  is_uncontrolled: false
   main: web
   port_map: "8035"
   scheme: http
-  screenshot_link: []
-  store_app_id: tg-uploader
   tagline:
     en_us: Upload large files to Telegram channels via web panel or bot.
-  thumbnail: ""
   title:
-    custom: ""
     en_us: TG Uploader
