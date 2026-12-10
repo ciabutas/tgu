@@ -130,7 +130,7 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
 }
 ```
 
-## Queue URL / YouTube
+## Queue URL / yt-dlp
 
 ### `POST /api/v1/jobs`
 
@@ -139,12 +139,16 @@ Body:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `url` | string | Required. http(s) URL (`source` is also accepted). |
-| `type` | string | `auto` (default), `url`, or `youtube`. |
+| `type` | string | `auto` (default), `url`, or `ytdlp`. `youtube` is accepted as an alias for `ytdlp`. |
 | `target` | string \| string[] | Target channel(s)/chat(s); falls back to `DEFAULT_TARGET`. |
 | `caption` | string | Up to 1024 characters. |
-| `kind` | string | `auto` (default), `video`, `document`, or `gif`. |
+| `kind` | string | `auto` (default), `video`, `audio`, `document`, or `gif`. `auto` sends audio-only files as audio. |
 | `parse_mode` | string | `text` (default), `html`, or `markdown`. |
 | `idempotency_key` | string | Optional; repeated requests return the original job. |
+
+`auto` first tries a direct HTTP download. If the response is an HTML page (or the direct
+request fails), it retries with `yt-dlp` when `ALLOW_YTDLP=true`. Use `url` to force a direct
+file download or `ytdlp` to force yt-dlp.
 
 The `Idempotency-Key` HTTP header is also accepted. Response: `202 Accepted`.
 
@@ -154,8 +158,8 @@ curl -sS -X POST \
   -H 'Content-Type: application/json' \
   "$BASE?r=%2Fapi%2Fv1%2Fjobs" \
   -d '{
-    "url": "https://youtu.be/dQw4w9WgXcQ",
-    "type": "youtube",
+    "url": "https://vimeo.com/123456789",
+    "type": "ytdlp",
     "target": "@my_channel",
     "caption": "Example",
     "kind": "auto",
@@ -242,7 +246,7 @@ root and assembled only after the final chunk.
 | `mime` | string | Optional; inferred from the extension. |
 | `target` | string \| string[] | Optional if `DEFAULT_TARGET` is set. |
 | `caption` | string | Up to 1024 characters. |
-| `kind` | string | `auto`, `video`, `document`, or `gif`. |
+| `kind` | string | `auto`, `video`, `audio`, `document`, or `gif`. `auto` sends audio-only files as audio. |
 | `parse_mode` | string | `text`, `html`, or `markdown`. |
 
 ```bash

@@ -4,7 +4,9 @@ namespace TgApp\Bot;
 
 use danog\MadelineProto\EventHandler\Attributes\Cron;
 use danog\MadelineProto\EventHandler\Attributes\Handler;
+use danog\MadelineProto\EventHandler\Media\AbstractAudio;
 use danog\MadelineProto\EventHandler\Media\AbstractVideo;
+use danog\MadelineProto\EventHandler\Media\Audio;
 use danog\MadelineProto\EventHandler\Media\Document;
 use danog\MadelineProto\EventHandler\Media\Gif;
 use danog\MadelineProto\EventHandler\Media\RoundVideo;
@@ -46,7 +48,13 @@ final class Bot extends SimpleEventHandler
     public function getReportPeers(): array
     {
         try {
-            return Config::instance()->adminIds;
+            // Internal MadelineProto reports must never be posted to a channel
+            // or group, even if a channel ID was mistakenly put in ADMIN_IDS.
+            // Only positive Telegram user IDs are safe report destinations.
+            return array_values(array_filter(
+                Config::instance()->adminIds,
+                static fn (int $id): bool => $id > 0,
+            ));
         } catch (\Throwable) {
             return [];
         }
@@ -102,6 +110,14 @@ final class Bot extends SimpleEventHandler
         }
 
         if ($message->media !== null) {
+            // Media posted in a channel/group is that chat's own content, not
+            // a queue request. Ignore it silently there (no replies, no
+            // duplicate re-uploads of admins' posts). Only explicit commands
+            // such as /upload act in public chats; direct media queued by
+            // sending it to the bot happens in the private chat.
+            if (!$this->isPrivateChat($message)) {
+                return;
+            }
             $this->enqueueTelegramMedia($message);
             return;
         }
@@ -109,7 +125,7 @@ final class Bot extends SimpleEventHandler
         // Hint only in the private chat. Plain text in a channel or group is ignored.
         if ($this->isPrivateChat($message)) {
             $message->reply(
-                "Send a video or document to queue it, or use /upload <url> | <caption>.\n"
+                "Send a video, audio, GIF or document to queue it, or use /upload <url> | <caption>.\n"
                 . "Use /help for all commands."
             );
         }
@@ -128,6 +144,54 @@ final class Bot extends SimpleEventHandler
             return false;
         }
         return $type === 'user' || $type === 'bot';
+    }
+
+    /**
+     * Target for a job queued from this chat.
+     *
+     * An explicit /target saved for the chat wins. Otherwise, when the
+     * command/media was sent in a channel, supergroup or group, the upload
+     * goes back to that same chat. Only a private chat falls back to
+     * DEFAULT_TARGET.
+     */
+    private function effectiveChatTarget(Message $message): string
+    {
+        $stored = $this->queue->getChatTarget($message->chatId);
+        if ($stored !== null && trim($stored) !== '') {
+            return trim($stored);
+        }
+
+        $sameChat = $this->currentChatUploadTarget($message);
+        if ($sameChat !== '') {
+            return $sameChat;
+        }
+
+        return $this->config->defaultTarget;
+    }
+
+    /**
+     * The current chat's uploadable ID, or '' for a private/user chat.
+     * Channels, supergroups and groups upload back to themselves.
+     */
+    private function currentChatUploadTarget(Message $message): string
+    {
+        try {
+            $info = $this->getInfo($message->chatId);
+        } catch (\Throwable $e) {
+            $this->log('current chat lookup failed: ' . $e->getMessage());
+            return '';
+        }
+        if (!is_array($info)) {
+            return '';
+        }
+
+        $type = (string) ($info['type'] ?? '');
+        if (!in_array($type, ['channel', 'supergroup', 'group', 'chat'], true)) {
+            return '';
+        }
+
+        $id = $info['bot_api_id'] ?? $message->chatId;
+        return is_int($id) || is_string($id) ? (string) $id : '';
     }
 
     private function handleCommand(Message $message, string $command): void
@@ -187,7 +251,7 @@ final class Bot extends SimpleEventHandler
     {
         $raw = trim(implode(' ', $args));
         if ($raw === '') {
-            $current = $this->queue->getChatTarget($message->chatId) ?? $this->config->defaultTarget;
+            $current = $this->effectiveChatTarget($message);
             $message->reply('Default target: ' . ($current !== '' ? $current : '(not set)'));
             return;
         }
@@ -240,21 +304,28 @@ final class Bot extends SimpleEventHandler
             return;
         }
 
-        $target = $this->queue->getChatTarget($message->chatId) ?? $this->config->defaultTarget;
+        $target = $this->effectiveChatTarget($message);
         if ($target === '') {
-            $message->reply('No target set. Use /target @channel first, or set DEFAULT_TARGET in .env.');
+            $message->reply('No target set. Send this in the target channel/group, use /target @channel first, or set DEFAULT_TARGET in .env.');
             return;
         }
 
-        $type = Util::isYoutubeUrl($url) ? 'youtube' : 'url';
-        if ($type === 'youtube' && !$this->config->allowYoutube) {
-            $message->reply('YouTube downloads are disabled.');
+        $type = Util::isYoutubeUrl($url) ? 'ytdlp' : 'url';
+        if ($type === 'ytdlp' && !$this->config->allowYtdlp) {
+            $message->reply('yt-dlp downloads are disabled.');
             return;
         }
 
         $jobId = $this->queue->enqueue([
             'source_type' => $type,
             'source_ref' => $url,
+            'source_meta' => [
+                'auto' => true,
+                // Remember the original /upload post so UploadService can
+                // delete it from a channel/group once the upload succeeds.
+                'command_chat_id' => (string) $message->chatId,
+                'command_message_id' => (int) $message->id,
+            ],
             'target_peer' => $target,
             'caption' => $caption,
             'kind' => $kind,
@@ -274,8 +345,8 @@ final class Bot extends SimpleEventHandler
         if ($media === null) {
             return;
         }
-        if (!($media instanceof Video || $media instanceof Gif || $media instanceof RoundVideo || $media instanceof Document)) {
-            $message->reply('Unsupported media type. Send a video, GIF or document.');
+        if (!($media instanceof Video || $media instanceof Gif || $media instanceof RoundVideo || $media instanceof AbstractAudio || $media instanceof Document)) {
+            $message->reply('Unsupported media type. Send a video, audio, GIF or document.');
             return;
         }
 
@@ -283,8 +354,13 @@ final class Bot extends SimpleEventHandler
             $media instanceof Video => 'video',
             $media instanceof Gif => 'gif',
             $media instanceof RoundVideo => 'video',
+            $media instanceof AbstractAudio => 'audio',
             default => 'document',
         };
+        // An audio file sent as a document should still upload as audio.
+        if ($kind === 'document' && str_starts_with(strtolower($media->mimeType), 'audio/')) {
+            $kind = 'audio';
+        }
 
         $meta = [
             'file_id' => $media->botApiFileId,
@@ -300,6 +376,17 @@ final class Bot extends SimpleEventHandler
             $meta['width'] = $media->width;
             $meta['height'] = $media->height;
         }
+        if ($media instanceof AbstractAudio) {
+            $meta['duration'] = $media->duration;
+        }
+        if ($media instanceof Audio) {
+            if (($media->title ?? '') !== '') {
+                $meta['title'] = $media->title;
+            }
+            if (($media->performer ?? '') !== '') {
+                $meta['performer'] = $media->performer;
+            }
+        }
 
         if ($media->size <= 0) {
             $message->reply('Could not determine the file size.');
@@ -310,7 +397,7 @@ final class Bot extends SimpleEventHandler
             return;
         }
 
-        $target = $this->queue->getChatTarget($message->chatId) ?? $this->config->defaultTarget;
+        $target = $this->effectiveChatTarget($message);
         if ($target === '') {
             $message->reply('No target set. Use /target @channel first, or set DEFAULT_TARGET in .env.');
             return;
@@ -841,13 +928,14 @@ final class Bot extends SimpleEventHandler
         return <<<TXT
         Telegram large-file uploader (MTProto, up to 2 GB)
 
-        Send or forward a video/GIF/document to upload it to the current target.
+        In the private chat, send or forward a video, audio file, GIF or document to upload it to the current target.
+        Media posted in a channel/group is ignored; use /upload there, and it goes back to that same chat unless /target overrides it.
         Caption of the media message becomes the Telegram caption.
 
         Commands:
         /target <name|id>[, ...]      Set default target(s) for this chat
         /channels                    List channels the bot can see
-        /upload <url> | <caption>    Queue a direct URL or YouTube link
+        /upload <url> | <caption>    Queue a direct URL or a yt-dlp-supported page
         /upload --document <url> | <caption>
         /queue                       Show recent jobs
         /status <id>                 Show job details

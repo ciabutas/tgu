@@ -12,6 +12,7 @@ if (PHP_SAPI !== 'cli') {
  * Examples:
  *   php bin/enqueue.php --source /home/tgapp/video.mp4 --target @mychannel --caption "Hello"
  *   php bin/enqueue.php --source https://youtu.be/XXXX --target @mychannel --wait
+ *   php bin/enqueue.php --source https://vimeo.com/123456 --type ytdlp
  *   php bin/enqueue.php --source https://example.com/video.mp4 --type url
  */
 
@@ -24,7 +25,7 @@ require dirname(__DIR__) . '/vendor/autoload.php';
 
 $opts = getopt('', ['source:', 'target:', 'caption:', 'kind:', 'type:', 'name:', 'wait', 'timeout:', 'idempotency:']);
 if (!is_array($opts) || !isset($opts['source'])) {
-    fwrite(STDERR, "Usage: php bin/enqueue.php --source <path|url> [--target @channel] [--caption text] [--kind auto|video|document|gif] [--type auto|url|youtube|local] [--wait]\n");
+    fwrite(STDERR, "Usage: php bin/enqueue.php --source <path|url> [--target @channel] [--caption text] [--kind auto|video|audio|document|gif] [--type auto|url|ytdlp|local] [--wait]\n");
     exit(2);
 }
 
@@ -44,13 +45,17 @@ if ($target === '') {
     fwrite(STDERR, "No target. Use --target or set DEFAULT_TARGET in .env\n");
     exit(2);
 }
-if (!in_array($kind, ['auto', 'video', 'document', 'gif'], true)) {
+if (!in_array($kind, ['auto', 'video', 'audio', 'document', 'gif'], true)) {
     fwrite(STDERR, "Invalid --kind\n");
     exit(2);
 }
-if (!in_array($type, ['auto', 'url', 'youtube', 'local'], true)) {
+if (!in_array($type, ['auto', 'url', 'ytdlp', 'youtube', 'local'], true)) {
     fwrite(STDERR, "Invalid --type\n");
     exit(2);
+}
+$auto = $type === 'auto';
+if ($type === 'youtube') {
+    $type = 'ytdlp';
 }
 
 $fileSize = null;
@@ -58,7 +63,7 @@ $mime = null;
 $fileName = $name !== '' ? Util::safeFilename($name) : null;
 
 if ($type === 'auto') {
-    $type = Util::isYoutubeUrl($source) ? 'youtube' : (preg_match('#^https?://#i', $source) ? 'url' : 'local');
+    $type = Util::isYoutubeUrl($source) ? 'ytdlp' : (preg_match('#^https?://#i', $source) ? 'url' : 'local');
 }
 
 if ($type === 'local') {
@@ -80,8 +85,8 @@ if ($type === 'local') {
         fwrite(STDERR, "Expected an http(s) URL\n");
         exit(2);
     }
-    if ($type === 'youtube' && !$config->allowYoutube) {
-        fwrite(STDERR, "YouTube is disabled\n");
+    if ($type === 'ytdlp' && !$config->allowYtdlp) {
+        fwrite(STDERR, "yt-dlp downloads are disabled (ALLOW_YTDLP=false)\n");
         exit(2);
     }
     $fileName ??= Util::safeFilename(basename((string) parse_url($source, PHP_URL_PATH)), 'download');
@@ -95,6 +100,7 @@ if ($fileSize !== null && $fileSize > $config->maxFileBytes) {
 $jobId = $queue->enqueue([
     'source_type' => $type,
     'source_ref' => $source,
+    'source_meta' => $auto ? ['auto' => true] : [],
     'target_peer' => $target,
     'caption' => $caption,
     'kind' => $kind,

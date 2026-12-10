@@ -27,7 +27,7 @@ final class SourceResolver
             'local' => $this->resolveLocal($job, $ref),
             'web' => $this->resolveWeb($job, $ref),
             'url' => $this->resolveUrl($job, $ref, $onProgress, $isCanceled),
-            'youtube' => $this->resolveYoutube($job, $ref, $onProgress, $isCanceled),
+            'ytdlp', 'youtube' => $this->resolveYtdlp($job, $ref, $onProgress, $isCanceled),
             'telegram' => throw new \RuntimeException('Telegram file IDs are handled directly by the upload service'),
             default => throw new \RuntimeException("Unsupported source type: {$type}"),
         };
@@ -92,20 +92,29 @@ final class SourceResolver
         Util::assertPublicUrl($url, $this->config->allowPrivateUrls);
         $name = $this->nameFromUrl($url);
         $dest = $this->config->downloadDir . '/job-' . (int) $job['id'] . '-' . bin2hex(random_bytes(6)) . '-' . $name;
+        $auto = $this->isAutoJob($job);
 
-        $result = Util::httpDownload(
-            $url,
-            $dest,
-            $this->config->maxFileBytes,
-            function (int $done, int $total) use ($onProgress): void {
-                $progress = $total > 0 ? ($done / $total) * 100 : 0.0;
-                $onProgress($done, $total, $progress);
-            },
-            $isCanceled,
-            $this->config->allowPrivateUrls,
-        );
+        try {
+            $result = Util::httpDownload(
+                $url,
+                $dest,
+                $this->config->maxFileBytes,
+                function (int $done, int $total) use ($onProgress): void {
+                    $progress = $total > 0 ? ($done / $total) * 100 : 0.0;
+                    $onProgress($done, $total, $progress);
+                },
+                $isCanceled,
+                $this->config->allowPrivateUrls,
+            );
+        } catch (\Throwable $e) {
+            if ($auto && !$isCanceled() && $this->canUseYtdlp() && $this->shouldRetryWithYtdlp($e)) {
+                return $this->resolveYtdlpWithContext($job, $url, $onProgress, $isCanceled, $e);
+            }
+            throw $e;
+        }
 
         if ($result['size'] <= 0) {
+            @unlink($result['path']);
             throw new \RuntimeException('Downloaded file is empty');
         }
         if ($result['size'] > $this->config->maxFileBytes) {
@@ -113,7 +122,23 @@ final class SourceResolver
             throw new \RuntimeException('Downloaded file exceeds the configured maximum');
         }
 
-        $mime = is_string($result['mime']) && $result['mime'] !== '' ? $result['mime'] : $this->probe->detectMime($result['path']);
+        $mime = is_string($result['mime']) ? trim(explode(';', $result['mime'], 2)[0]) : '';
+        $detected = $this->probe->detectMime($result['path']);
+        if ($mime === '' || $mime === 'application/octet-stream') {
+            $mime = $detected;
+        }
+
+        if ($this->isHtmlMime($mime) || $this->isHtmlMime($detected)) {
+            @unlink($result['path']);
+            if ($auto && $this->canUseYtdlp()) {
+                return $this->resolveYtdlpWithContext($job, $url, $onProgress, $isCanceled, null);
+            }
+            $hint = !$this->config->allowYtdlp
+                ? 'ALLOW_YTDLP is false'
+                : 'yt-dlp is not installed at ' . $this->config->ytdlpBin;
+            throw new \RuntimeException('URL returned an HTML page, not a media file; ' . $hint . '.');
+        }
+
         $name = $this->ensureExtension($name, $mime);
 
         return [
@@ -129,15 +154,82 @@ final class SourceResolver
      * @param callable():bool $isCanceled
      * @return array{path:string,name:string,mime:string,cleanup:bool}
      */
-    private function resolveYoutube(array $job, string $url, callable $onProgress, callable $isCanceled): array
+    private function resolveYtdlpWithContext(
+        array $job,
+        string $url,
+        callable $onProgress,
+        callable $isCanceled,
+        ?\Throwable $directError,
+    ): array {
+        try {
+            return $this->resolveYtdlp($job, $url, $onProgress, $isCanceled);
+        } catch (\Throwable $e) {
+            if ($directError === null) {
+                // The HTML-page fallback has no direct-download error to prepend.
+                // resolveYtdlp() already prefixes its message with "yt-dlp failed:".
+                throw $e;
+            }
+            $detail = preg_replace('/^yt-dlp failed:\s*/i', '', $e->getMessage()) ?? $e->getMessage();
+            throw new \RuntimeException(
+                'Direct download failed: ' . $directError->getMessage() . '; yt-dlp failed: ' . $detail,
+                0,
+                $e
+            );
+        }
+    }
+
+    /** @param array<string,mixed> $job */
+    private function isAutoJob(array $job): bool
     {
-        if (!$this->config->allowYoutube) {
-            throw new \RuntimeException('YouTube downloads are disabled');
+        $meta = $job['source_meta'] ?? [];
+        if (is_string($meta) && $meta !== '') {
+            $decoded = json_decode($meta, true);
+            $meta = is_array($decoded) ? $decoded : [];
+        }
+        return is_array($meta) && !empty($meta['auto']);
+    }
+
+    private function canUseYtdlp(): bool
+    {
+        return $this->config->allowYtdlp && is_executable($this->config->ytdlpBin);
+    }
+
+    private function shouldRetryWithYtdlp(\Throwable $e): bool
+    {
+        $message = $e->getMessage();
+        foreach ([
+            'Malformed URL',
+            'Only http and https URLs',
+            'URLs with credentials',
+            'URL has no host',
+            'Local hostnames',
+            'Private or reserved',
+            'Could not resolve URL host',
+        ] as $skip) {
+            if (str_contains($message, $skip)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function isHtmlMime(string $mime): bool
+    {
+        $mime = strtolower(trim(explode(';', $mime, 2)[0]));
+        return $mime === 'text/html' || $mime === 'application/xhtml+xml';
+    }
+
+    /**
+     * @param callable(int,int,float):void $onProgress
+     * @param callable():bool $isCanceled
+     * @return array{path:string,name:string,mime:string,cleanup:bool}
+     */
+    private function resolveYtdlp(array $job, string $url, callable $onProgress, callable $isCanceled, int $depth = 0): array
+    {
+        if (!$this->config->allowYtdlp) {
+            throw new \RuntimeException('yt-dlp downloads are disabled (ALLOW_YTDLP=false)');
         }
         Util::assertPublicUrl($url, $this->config->allowPrivateUrls);
-        if (!Util::isYoutubeUrl($url)) {
-            throw new \RuntimeException('yt-dlp mode is limited to YouTube URLs; use URL mode for direct files');
-        }
         $bin = $this->config->ytdlpBin;
         if (!is_executable($bin)) {
             throw new \RuntimeException('yt-dlp is not installed at ' . $bin);
@@ -192,7 +284,21 @@ final class SourceResolver
         });
 
         if ($result['code'] !== 0) {
+            $output = $result['stderr'] . "\n" . $result['stdout'];
             $this->removeDir($dir);
+
+            // Some wrapper pages embed a real video (for example a YouTube
+            // watch URL in <source type="video/youtube">). yt-dlp's generic
+            // extractor then selects a bogus format with extension "youtube"
+            // and refuses it for safety. Extract the embedded URL yt-dlp
+            // found and retry against that page instead.
+            if ($depth < 2 && $this->isUnsafeExtensionError($output)) {
+                $embedded = $this->findEmbeddedYtdlpUrl($url);
+                if ($embedded !== null && !$this->sameUrl($embedded, $url)) {
+                    return $this->resolveYtdlp($job, $embedded, $onProgress, $isCanceled, $depth + 1);
+                }
+            }
+
             $tail = mb_substr(trim($result['stderr'] !== '' ? $result['stderr'] : $result['stdout']), -1000);
             throw new \RuntimeException('yt-dlp failed: ' . ($tail !== '' ? $tail : 'exit code ' . $result['code']));
         }
@@ -225,6 +331,69 @@ final class SourceResolver
             'mime' => $mime,
             'cleanup' => !$this->config->keepSources,
         ];
+    }
+
+    private function isUnsafeExtensionError(string $output): bool
+    {
+        return stripos($output, 'extracted extension') !== false
+            && stripos($output, 'is unusual') !== false;
+    }
+
+    /**
+     * Ask yt-dlp which URL it selected for this page, without downloading.
+     * Used only after an unsafe-extension failure, e.g. a wrapper page whose
+     * best format URL is the embedded YouTube watch page.
+     */
+    private function findEmbeddedYtdlpUrl(string $url): ?string
+    {
+        if (!$this->config->allowYtdlp || !is_executable($this->config->ytdlpBin)) {
+            return null;
+        }
+
+        $command = [
+            $this->config->ytdlpBin,
+            '--simulate',
+            '--no-playlist',
+            '--no-warnings',
+            '--socket-timeout', '30',
+            '--retries', '2',
+            '--print', '%(url)s',
+        ];
+        if ($this->config->ytdlpCookies !== '') {
+            $command[] = '--cookies';
+            $command[] = $this->config->ytdlpCookies;
+        }
+        $command[] = '--';
+        $command[] = $url;
+
+        try {
+            $result = Util::runProcessAsync($command);
+        } catch (\Throwable) {
+            return null;
+        }
+        if ($result['code'] !== 0) {
+            return null;
+        }
+
+        foreach (preg_split('/\s+/', trim($result['stdout'])) ?: [] as $candidate) {
+            $candidate = trim($candidate);
+            if ($candidate === '' || !preg_match('#^https?://#i', $candidate) || $this->sameUrl($candidate, $url)) {
+                continue;
+            }
+            try {
+                Util::assertPublicUrl($candidate, $this->config->allowPrivateUrls);
+            } catch (\Throwable) {
+                continue;
+            }
+            return $candidate;
+        }
+
+        return null;
+    }
+
+    private function sameUrl(string $a, string $b): bool
+    {
+        return rtrim($a, '/') === rtrim($b, '/');
     }
 
     private function nameFromUrl(string $url): string

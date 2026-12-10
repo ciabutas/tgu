@@ -581,7 +581,7 @@ final class Queue
             'updated_at' => (int) $job['updated_at'],
             'started_at' => $job['started_at'] !== null ? (int) $job['started_at'] : null,
             'finished_at' => $job['finished_at'] !== null ? (int) $job['finished_at'] : null,
-            'source' => in_array($job['source_type'], ['url', 'youtube'], true) ? (string) $job['source_ref'] : null,
+            'source' => in_array($job['source_type'], ['url', 'ytdlp', 'youtube'], true) ? (string) $job['source_ref'] : null,
         ];
         return $out;
     }

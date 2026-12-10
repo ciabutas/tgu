@@ -191,6 +191,7 @@ final class UploadService
 
         $this->queue->update($id, [
             'status' => 'uploading',
+            'kind' => $kind,
             'file_name' => $name,
             'file_size' => $size,
             'total_bytes' => $size,
@@ -261,7 +262,7 @@ final class UploadService
     }
 
     /**
-     * Resolve/download/probe a local, web, URL or YouTube source once.
+     * Resolve/download/probe a local, web, URL or yt-dlp source once.
      *
      * @param array<string,mixed> $job
      * @param list<string> $cleanup
@@ -271,7 +272,7 @@ final class UploadService
     {
         $id = (int) $job['id'];
         $type = (string) $job['source_type'];
-        $initialStatus = in_array($type, ['url', 'youtube'], true) ? 'downloading' : 'probing';
+        $initialStatus = in_array($type, ['url', 'ytdlp', 'youtube'], true) ? 'downloading' : 'probing';
         $this->queue->update($id, ['status' => $initialStatus, 'progress' => 0, 'bytes_done' => 0, 'error' => null]);
 
         $lastProgress = 0.0;
@@ -325,11 +326,22 @@ final class UploadService
         $height = (int) ($probe['height'] ?? 0) ?: null;
         $requestedKind = strtolower((string) ($job['kind'] ?: 'auto'));
         $kind = $requestedKind;
+        $note = null;
+        $isAudioOnly = (($probe['ok'] && !empty($probe['has_audio']) && empty($probe['has_video']))
+            || str_starts_with(strtolower($mime), 'audio/'));
         if ($kind === 'auto') {
-            $kind = ($probe['ok'] && $probe['has_video']) ? 'video' : 'document';
+            if ($probe['ok'] && $probe['has_video']) {
+                $kind = 'video';
+            } elseif ($isAudioOnly) {
+                $kind = 'audio';
+            } else {
+                $kind = 'document';
+            }
+        } elseif ($kind === 'audio' && !$isAudioOnly) {
+            $kind = 'document';
+            $note = 'Sent as document: no audio-only stream found';
         }
         $transcodeAllowed = $this->config->autoTranscode || $requestedKind === 'video';
-        $note = null;
 
         $compatible = (bool) ($probe['compatible'] ?? false);
         if ($kind === 'video' && !$compatible && $probe['ok']) {
@@ -515,6 +527,19 @@ final class UploadService
         $cancellation = $deferred->getCancellation();
 
         return match ($kind) {
+            'audio' => $this->api->sendAudio(
+                peer: $target,
+                file: $file,
+                thumb: $thumb,
+                caption: $caption,
+                parseMode: $parseMode,
+                callback: $callback,
+                fileName: $name,
+                mimeType: $mime,
+                duration: $duration,
+                title: trim(pathinfo($name, PATHINFO_FILENAME)) !== '' ? pathinfo($name, PATHINFO_FILENAME) : null,
+                cancellation: $cancellation,
+            ),
             'document' => $this->api->sendDocument(
                 peer: $target,
                 file: $file,
@@ -575,6 +600,9 @@ final class UploadService
     /** @param array<string,mixed> $job */
     private function notifyProgress(array $job, float $percent, float $speed, int $bytes, int $total): void
     {
+        if ($this->isPublicNoticeChat($job)) {
+            return;
+        }
         $text = sprintf(
             "⏳ Job #%d uploading…\n%.1f%% · %s%s · %.1f Mbps",
             (int) $job['id'],
@@ -589,6 +617,14 @@ final class UploadService
     /** @param array<string,mixed> $job */
     private function notifyDone(array $job, array $result): void
     {
+        if ($this->isPublicNoticeChat($job)) {
+            // Do not leave status/file_id chatter in a channel or group, and
+            // remove the original /upload command post now that the uploaded
+            // media is delivered.
+            $this->deleteNotice($job);
+            $this->deleteCommandMessage($job);
+            return;
+        }
         $lines = [
             "✅ Job #" . (int) $job['id'] . ' complete.',
             'Target: ' . ((string) $job['target_peer'] !== '' ? (string) $job['target_peer'] : $this->config->defaultTarget),
@@ -606,16 +642,97 @@ final class UploadService
     private function notifyFailure(array $job, \Throwable $e): void
     {
         $text = "❌ Job #" . (int) $job['id'] . " failed.\n" . mb_substr($e->getMessage(), 0, 1500);
-        $this->editNotice($job, $text);
+        if ($this->isPublicNoticeChat($job)) {
+            // Never post failure details into a channel/group. Remove the
+            // temporary queued notice instead; the web panel and logs carry
+            // the error.
+            $this->deleteNotice($job);
+        } else {
+            $this->editNotice($job, $text);
+        }
         try {
             $this->api->report($text);
         } catch (\Throwable) {
         }
     }
 
+    /**
+     * Queue notices live in notice_chat_id, which is a Bot API ID: positive
+     * for a private/user chat, negative for a group/channel/supergroup.
+     *
+     * @param array<string,mixed> $job
+     */
+    private function isPublicNoticeChat(array $job): bool
+    {
+        $chatId = $job['notice_chat_id'] ?? null;
+        return is_numeric($chatId) && (int) $chatId < 0;
+    }
+
+    /** @param array<string,mixed> $job */
+    private function deleteNotice(array $job): void
+    {
+        $chatId = $job['notice_chat_id'] ?? null;
+        $messageId = $job['notice_message_id'] ?? null;
+        if ($chatId === null || $messageId === null || $messageId === '') {
+            return;
+        }
+        $this->deleteChatMessage($chatId, (int) $messageId, 'notice');
+    }
+
+    /**
+     * Delete the original /upload command post after a successful upload.
+     * Only channel/group (supergroup) chats are cleaned up this way; private
+     * chat history is left alone. Best effort: it needs delete permission.
+     *
+     * @param array<string,mixed> $job
+     */
+    private function deleteCommandMessage(array $job): void
+    {
+        $meta = $job['source_meta'] ?? [];
+        if (is_string($meta) && $meta !== '') {
+            $decoded = json_decode($meta, true);
+            $meta = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($meta)) {
+            return;
+        }
+
+        $chatId = $meta['command_chat_id'] ?? $job['notice_chat_id'] ?? null;
+        $messageId = isset($meta['command_message_id']) ? (int) $meta['command_message_id'] : 0;
+        if ($chatId === null || $messageId <= 0) {
+            return;
+        }
+        if (!is_numeric($chatId) || (int) $chatId >= 0) {
+            return;
+        }
+
+        // Avoid a second delete when the command post is the notice itself.
+        if ((string) $chatId === (string) ($job['notice_chat_id'] ?? '')
+            && $messageId === (int) ($job['notice_message_id'] ?? 0)) {
+            return;
+        }
+
+        $this->deleteChatMessage($chatId, $messageId, 'command message for job #' . (int) ($job['id'] ?? 0));
+    }
+
+    private function deleteChatMessage(int|string $chatId, int $messageId, string $what): void
+    {
+        try {
+            $this->api->channels->deleteMessages(
+                channel: $chatId,
+                id: [$messageId],
+            );
+        } catch (\Throwable $e) {
+            $this->log("{$what} delete failed: " . $e->getMessage());
+        }
+    }
+
     /** @param array<string,mixed> $job */
     private function editNotice(array $job, string $text): void
     {
+        if ($this->isPublicNoticeChat($job)) {
+            return;
+        }
         $chatId = $job['notice_chat_id'] ?? null;
         $messageId = $job['notice_message_id'] ?? null;
         if ($chatId === null || $messageId === null || $messageId === '') {

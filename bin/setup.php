@@ -102,7 +102,8 @@ SPLIT_LARGE=false
 KEEP_SOURCES=false
 
 # Sources
-ALLOW_YOUTUBE=true
+# YouTube and other sites supported by yt-dlp.
+ALLOW_YTDLP=true
 ALLOW_PRIVATE_URLS=false
 YTDLP_BIN={$ytdlpBin}
 YTDLP_COOKIES=

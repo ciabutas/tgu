@@ -1,6 +1,6 @@
 # Project State — TG Uploader
 
-Last updated: **2026-12-08**
+Last updated: **2026-12-10**
 
 This file is a rebuild/operations cheat sheet. It intentionally contains **no real
 credentials**. Secrets live only in:
@@ -13,15 +13,16 @@ credentials**. Secrets live only in:
 
 ## 1. What this project is
 
-A self-hosted Telegram uploader using **MadelineProto with a bot token** (MTProto, no phone
-or user session). It bypasses the Bot API's 50 MB upload limit and can send files up to the
-MTProto bot ceiling of **2 GB**.
+A self-hosted Telegram uploader using **MadelineProto with a shared bot token** for all
+uploads (MTProto, so it bypasses the Bot API's 50 MB limit and can send files up to the
+MTProto bot ceiling of **2 GB**). Telegram users may sign in with their own phone/code/2FA
+solely to discover channels where they are admins; uploads still use the shared bot.
 
 Input paths:
 
 - media sent or forwarded to the bot
 - direct HTTP(S) URL
-- YouTube URL via `yt-dlp`
+- any page supported by `yt-dlp` (YouTube, Vimeo, TikTok, X, and many other sites)
 - browser chunked upload
 - watched local folders
 
@@ -37,34 +38,39 @@ Output:
 | Item | Value |
 | --- | --- |
 | Public URL | `https://tg.example.com/tg/` |
-| Gitea repository | `http://GITEA-HOST:3000/OWNER/tg-uploader` |
-| Project root | `/opt/tg-uploader` |
+| Source repositories | Gitea mirror (`http://GITEA-HOST:3000/OWNER/tg-uploader`) and GitHub `ciabutas/tgu` |
+| Project root | `/opt/tg-uploader` (example) |
 | Runtime root | `/home/tgapp/.tgapp` (`0700`, outside docroot) |
-| Docker deployment | `Dockerfile`, `docker-compose.yml`, `docker/`, `Makefile`; added 2026-12-06, not started at last check |
-| Docker runtime | `./data` bind-mounted to `/data`; web and worker containers share it |
-| Telegram bot | `@your_bot` (public username; token is in runtime `.env`) |
-| Web PHP | PHP 8.3.37 FPM, custom pool `tg.example.com` running as `tgapp` |
-| CLI PHP | PHP 8.4.28 |
-| nginx | 1.30.8 |
-| ffmpeg / ffprobe | 7.1.5 |
-| yt-dlp | 2026.12.06 at `/home/tgapp/.tgapp/bin/yt-dlp` |
-| Composer | 2.8.10 |
-| Queue at last check | test history only; no pending jobs |
+| Host deployment | nginx + PHP-FPM and a user systemd unit (`tgapp.service`) with `Restart=always`; linger enabled |
+| Docker/CasaOS | prebuilt image `ghcr.io/ciabutas/tgu`; `web` + `worker` containers share `/DATA/AppData/tg-uploader/data`; web port `8035` in `deploy/casaos-compose.yml` |
+| Image CI | `.github/workflows/docker-image.yml` builds `linux/amd64` + `linux/arm64` and pushes `:latest` and commit tags to GHCR |
+| Telegram bot | `@your_bot`; token is in the runtime `.env`. One shared bot performs all uploads. |
+| Web PHP | PHP 8.3+ FPM (the host may use 8.4); same application user as the worker on the host |
+| CLI PHP | PHP 8.3+ 64-bit |
+| yt-dlp | current standalone binary at `/home/tgapp/.tgapp/bin/yt-dlp` |
+| Queue at last check | 34 done, 1 failed, 0 pending; daemon heartbeat fresh |
 | Watcher | disabled (`WATCH_DIRS` empty) |
-| Targets | two private channels configured in `TARGET_CHANNELS`; titles cached in SQLite |
+| Targets | channels where the bot is admin; owner can set `TARGET_CHANNELS`, users refresh their own list at `/channels` |
 | Codec defaults | `AUTO_REMUX=true`, `AUTO_TRANSCODE=true` |
-| Service | `deploy/tgapp.service`; at last check **not installed** and a temporary `php bin/daemon.php` was running |
+| Auth | owner password (`WEB_PASSWORD` / `WEB_PASSWORD_HASH`) + Telegram phone/code/2FA login for users; new users are pending until approved |
+| Service | host user unit `~/.config/systemd/user/tgapp.service`, or the Docker `worker` container. Only one worker per bot token. |
 | Health at last check | `php bin/check.php` → `0 failure(s), 0 warning(s)` |
 
-The web/FPM pool runs as **`tgapp`**, not `www-data`, in this deployment. That is why the
-project and runtime directories can be group-private. On a rebuild, either keep that pool
-user or grant the web user read access to the project and write access to the runtime
-directories.
+The web/FPM pool should run as the same application user as the worker (`tgapp` in the
+example above), not `www-data`, so both can read/write the runtime and the per-user Telegram
+sessions. On a rebuild, either keep that pool user or grant the web user read access to the
+project and write access to the runtime directories.
+
+Multi-user mode: the owner account is user id `0` and authenticates with the password. Other
+users authenticate through `/telegram` with their own phone/code/2FA and get a MadelineProto
+session under `user-sessions/`. They see only channels where they are admins and where the
+shared bot is also an admin. The owner approves users at `/users`; jobs and uploads are
+scoped by `user_id`.
 
 In Docker mode there are two containers from the same image: `web` runs nginx + PHP-FPM and
-`worker` runs `bin/daemon.php`. Both mount `./data` at `/data`, and the entrypoint runs the
-app as the owner of that directory (or `PUID`/`PGID` when set). Container paths are injected
-as environment variables, so an existing host `.env` does not need its path values rewritten.
+`worker` runs `bin/daemon.php`. Both mount the same data directory (`/data`, or
+`/DATA/AppData/tg-uploader/data` on CasaOS), so they share `.env`, SQLite, sessions, and logs.
+The worker waits for Telegram credentials and does not build anything locally.
 
 ## 3. Architecture / data flow
 
@@ -72,16 +78,19 @@ as environment variables, so an existing host `.env` does not need its path valu
 Browser / API / Telegram bot / CLI / watched folder
                     |
                     v
-          SQLite queue (jobs, uploads)
+  Web auth: owner password or Telegram user session
                     |
-       Bot cron tick every 2 seconds
+                    v
+ SQLite queue (jobs, uploads, users, user_channels)
+                    |
+       Worker queue tick every 2 seconds
                     |
                     v
             UploadService
        /          |           \
  SourceResolver  MediaProbe   MadelineProto
  (local/web/url/  (ffprobe,   (sendVideo,
-  youtube/telegram) remux,     sendDocument,
+  ytdlp/telegram)   remux,     sendDocument,
                     transcode, sendGif)
                     thumb)
                     |
@@ -92,8 +101,15 @@ Browser / API / Telegram bot / CLI / watched folder
        jobs.file_id + jobs.message_id
 ```
 
-The daemon is both the Telegram update handler and the queue worker. There is **no separate
-worker process**.
+The daemon is both the Telegram update handler and the queue worker. On the host there is
+**no separate worker process**; in Docker the `worker` container runs that daemon and the
+`web` container serves the panel/API.
+
+Multi-user scoping happens in the web layer and in `Queue`: the owner (user id `0`) sees all
+jobs, while a Telegram user sees only jobs/uploads with their `user_id`. Non-owner jobs are
+rejected unless the target is one of their `user_channels` rows with status `ready`, which is
+set only after the Bot API confirms the shared bot is an admin of that channel. `/api/v1`
+requests are treated as owner-scoped.
 
 ## 4. Fast rebuild from zero
 
@@ -127,21 +143,27 @@ Composer.
 
 ### 4.3 Create the runtime outside the web root
 
+Preferred first run: open `/setup` in the browser (or `/tg/index.php?r=%2Fsetup`) and complete
+the form. It writes `.env` and generates secrets. On a host, `bin/setup.php` is the CLI
+fallback:
+
 ```bash
 php bin/setup.php
 chmod 700 /home/tgapp/.tgapp
 chmod 600 /home/tgapp/.tgapp/.env /home/tgapp/.tgapp/SECRETS.txt
 ```
 
-`bin/setup.php` is safe to re-run: it does **not** overwrite an existing `.env`.
+`bin/setup.php` is safe to re-run: it does **not** overwrite an existing `.env`. In Docker,
+the same paths live under `/data`, and the setup wizard writes `/data/.env`.
 
-It creates:
+The runtime tree (created by setup and `Config` on first load):
 
 ```text
 /home/tgapp/.tgapp/
 ├── .env
 ├── SECRETS.txt
-├── sessions/
+├── sessions/             # shared bot session (bot.madeline)
+├── user-sessions/        # per-user Telegram MTProto sessions
 ├── db/
 ├── logs/
 ├── tmp/
@@ -158,25 +180,31 @@ Use `.env.example` as the canonical template. Minimum required values:
 API_ID=...
 API_HASH=...
 BOT_TOKEN=...
-ADMIN_IDS=...
+ADMIN_IDS=...                   # Telegram USER IDs only (never channel IDs)
 DEFAULT_TARGET=-100...          # or @channel; comma-separated for several
-TARGET_CHANNELS=-100...,-100... # channels shown in the web picker
+TARGET_CHANNELS=-100...,-100... # channels shown in the owner picker
 WEB_PASSWORD=                   # optional plaintext login password (wins over the hash)
 WEB_PASSWORD_HASH=...
 API_TOKEN=...
 APP_URL=https://tg.example.com/tg
 TGAPP_RUNTIME=/home/tgapp/.tgapp
 SESSION_PATH=/home/tgapp/.tgapp/sessions/bot.madeline
+USER_SESSION_DIR=/home/tgapp/.tgapp/user-sessions
 DB_PATH=/home/tgapp/.tgapp/db/queue.sqlite
 MAX_FILE_BYTES=2147483648
 YTDLP_BIN=/home/tgapp/.tgapp/bin/yt-dlp
+ALLOW_YTDLP=true
+ALLOW_TELEGRAM_SIGNUP=true
 ```
 
 Important: `API_ID`/`API_HASH` identify the MTProto **application**, not a phone account.
-The bot token is the only Telegram login used.
+The bot token is the only Telegram login used for uploads; `/telegram` creates optional
+per-user sessions for channel discovery.
 
 To find your Telegram user ID, start the bot and send `/id`, then put the reported
-`sender_id` in `ADMIN_IDS`. If `ADMIN_IDS` is empty, even `/id` is rejected.
+`sender_id` in `ADMIN_IDS`. `ADMIN_IDS` must contain **user IDs only** — channel IDs do not
+grant bot control. `/id` responds for any chat; other commands reply “Not authorized” unless
+the sender is in `ADMIN_IDS`.
 
 ### 4.5 Install/update standalone yt-dlp
 
@@ -190,8 +218,11 @@ chmod 755 /home/tgapp/.tgapp/bin/yt-dlp
 /home/tgapp/.tgapp/bin/yt-dlp --version
 ```
 
-Set `YTDLP_BIN` to that path. For age/region-restricted videos, set `YTDLP_COOKIES` to a
-Netscape-format cookie file.
+Set `YTDLP_BIN` to that path and keep `ALLOW_YTDLP=true`. For age/region/login-restricted
+sites, set `YTDLP_COOKIES` to a Netscape-format cookie file. The URL form’s **Auto** mode
+tries a direct download first and retries with `yt-dlp` when the response is HTML (or the
+direct request fails); choose **Direct file URL** to force a direct download or **yt-dlp** to
+force the extractor.
 
 ### 4.6 Verify config and bot login
 
@@ -208,6 +239,9 @@ daemon, rename/remove `sessions/bot.madeline`, then run `bin/login.php` again.
 
 ### 4.7 Install the systemd service
 
+The repository template `deploy/tgapp.service` is a **system** unit for a dedicated `tgapp`
+user:
+
 ```bash
 cd /opt/tg-uploader
 sudo cp deploy/tgapp.service /etc/systemd/system/tgapp.service
@@ -217,15 +251,29 @@ sudo systemctl status tgapp --no-pager
 php bin/check.php
 ```
 
-Do not run the temporary daemon and the systemd service at the same time.
+A per-user unit works without root. Copy the template to
+`~/.config/systemd/user/tgapp.service`, remove `User=`/`Group=`, point
+`WorkingDirectory`/`Environment`/`ExecStart` at the current checkout/runtime, then:
 
-The unit uses:
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now tgapp
+sudo loginctl enable-linger "$USER"
+systemctl --user status tgapp --no-pager
+php bin/check.php
+```
 
-- `User=tgapp`, `Group=tgapp`
-- `WorkingDirectory=/opt/tg-uploader`
-- `Environment=TGAPP_RUNTIME=/home/tgapp/.tgapp`
+Do not run the temporary daemon and the systemd service at the same time. The unit uses
+`Restart=always`, which is what makes the Setup page’s **Restart worker** button work: the
+web app writes `daemon_restart_requested`, the worker exits when it is idle between checks,
+and systemd starts it again. A bare unsupervised `php bin/daemon.php` will exit and stay down.
+
+Key unit settings:
+
+- `User=tgapp`, `Group=tgapp` in the system template
+- `WorkingDirectory` at the checkout and `TGAPP_RUNTIME` at the runtime directory
 - `ExecStart=/usr/bin/php .../bin/daemon.php`
-- `ProtectHome=read-only` with `ReadWritePaths=/home/tgapp/.tgapp`
+- `ProtectHome=read-only` with `ReadWritePaths=/home/tgapp/.tgapp` in the system template
 
 If you move the runtime directory, update both `TGAPP_RUNTIME` and `ReadWritePaths`.
 
@@ -276,57 +324,74 @@ cd /opt/tg-uploader
 php bin/enqueue.php --source /home/tgapp/test.mp4 --target '<chat_id>' --wait
 ```
 
-### 4.10 Docker deployment
+### 4.10 Docker / CasaOS deployment (prebuilt GHCR image)
 
-Files added for Docker:
+Images are built and pushed by GitHub Actions; **CasaOS must not build locally**:
 
-- `Dockerfile` — multi-stage image (`composer:2` vendor stage + `php:8.3-fpm-bookworm` runtime)
-- `docker-compose.yml` — `web` (nginx + PHP-FPM) and `worker` (MadelineProto daemon) services
-- `docker/nginx.conf` — serves the app at `/tg/`, supports pretty and `?r=` routes
+- `ghcr.io/ciabutas/tgu:latest` plus commit tags
+- `linux/amd64` and `linux/arm64`
+- workflow: `.github/workflows/docker-image.yml`
+
+Deployment files:
+
+- `deploy/casaos-compose.yml` — `web` + `worker`, shared CasaOS data directory, port `8035`
+- `docker-compose.yml` — local/self-hosted Compose equivalent
+- `Dockerfile` — multi-stage image (`composer:2` vendor stage + PHP-FPM runtime)
+- `docker/nginx.conf` — serves the app at `/tg/`, pretty and `?r=` routes
 - `docker/php.ini` — container PHP defaults
 - `docker/supervisord.conf` — web container process manager
-- `docker/entrypoint.sh` — runtime dir/setup/bootstrap; worker waits for Telegram credentials
-- `.dockerignore` — excludes secrets/runtime/vendor/docs from build context
-- `Makefile` — common Compose wrappers
-- `data/.gitkeep` — bind-mount target; real runtime files are ignored
+- `docker/entrypoint.sh` — runtime bootstrap; worker waits for Telegram credentials
+- `.dockerignore` — excludes secrets/runtime/vendor/docs from the build context
 
-Quick start:
+CasaOS quick start:
+
+1. Import `deploy/casaos-compose.yml` (or create the two services manually) and set
+   `WEB_PASSWORD` in the stack environment.
+2. Pull and recreate from the registry:
 
 ```bash
-cd /opt/tg-uploader
-mkdir -p data
-WEB_PASSWORD='choose-a-strong-password' docker compose up -d --build
-# Without WEB_PASSWORD, read the generated password:
-cat data/SECRETS.txt
-nano data/.env   # set API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET, TARGET_CHANNELS, APP_URL
-docker compose restart
-docker compose exec -u www-data web php bin/check.php
+docker compose -f deploy/casaos-compose.yml pull
+docker compose -f deploy/casaos-compose.yml up -d
+```
+
+3. Open `http://<casaos-ip>:8035/tg/`, log in with the owner password, and complete `/setup`.
+4. Confirm the worker is online:
+
+```bash
+curl -fsS 'http://<casaos-ip>:8035/tg/index.php?r=%2Fhealth'
+docker logs --tail=120 tg-uploader-worker
 ```
 
 Docker notes:
 
-- Set the web login password with the `WEB_PASSWORD` environment variable (for example in
-  `docker-compose.yml`, CasaOS, or a local `.env`). It takes precedence over
-  `WEB_PASSWORD_HASH`, so no generated password is required.
-- The web container listens on `8080` by default (`TGAPP_PORT` overrides it).
-- `./data` is mounted as `/data` in both containers. The entrypoint runs as the owner of
-  `./data`; if Docker created it as root, run `sudo chown -R "$(id -u):$(id -g)" data`.
-- The image sets container runtime paths via environment variables, so a copied host `.env`
-  keeps working without path edits.
-- The worker waits until Telegram credentials are configured, then starts `bin/daemon.php`.
-- Do not run the host `tgapp` service and the Docker worker at the same time.
+- CasaOS data path: `/DATA/AppData/tg-uploader/data` mounted at `/data`; both containers
+  share `.env`, SQLite, the bot session, per-user sessions, and logs.
+- `WEB_PASSWORD` is passed as an environment variable and takes precedence over
+  `WEB_PASSWORD_HASH`. Without it, read the generated password from `data/SECRETS.txt`.
+- The CasaOS compose template maps web port `8035`; local Compose defaults to `8080`
+  (`TGAPP_PORT` overrides it).
+- The worker waits for Telegram credentials and does not need a local build. The web
+  container runs `bin/setup.php`/entrypoint bootstrap when `.env` is missing.
+- The Setup page’s **Restart worker** button writes `daemon_restart_requested`; the worker
+  exits when idle and Docker’s restart policy/supervisor brings it back.
+- Do not run the host `tgapp` service and the Docker worker at the same time — both would
+  use the same bot token/session.
+- If a stale bot session causes a crash loop, stop the stack, remove
+  `/DATA/AppData/tg-uploader/data/sessions/bot.madeline*`, and start it again so the
+  entrypoint/log-in flow recreates it.
 - For watched/local files, mount the host folder into both containers (for example
   `/srv/media:/watch:ro`) and set `ALLOWED_LOCAL_ROOTS=/data,/watch`, `WATCH_DIRS=/watch`.
-- If this host user cannot access the Docker socket, add them to the `docker` group and
+- If the host user cannot access the Docker socket, add them to the `docker` group and
   re-login, or run Compose with `sudo`.
 
 Then verify:
 
-1. Web login at `https://tg.example.com/tg/`.
-2. Bot: send `/start`, `/id`, `/target`, then a small video/document.
-3. Telegram target channel receives the media.
-4. `file_id` appears in the panel/API after the job reaches `done`.
-5. `php bin/check.php` reports a fresh daemon heartbeat.
+1. Web login at `https://tg.example.com/tg/` (or `http://<casaos-ip>:8035/tg/`).
+2. `/setup` saves config and **Restart worker** brings the worker back.
+3. Telegram login `/telegram` registers a pending user; owner approves it at `/users`.
+4. User `/channels` refresh shows bot-admin channels as `ready`.
+5. Bot: send `/start`, `/id`, `/target`, then a small video/document.
+6. Telegram target channel receives the media; `file_id` appears after `done`.
 
 ## 5. Runtime files and what to back up
 
@@ -335,7 +400,8 @@ Then verify:
 ├── .env                  # credentials/config, 0600
 ├── SECRETS.txt           # web password + API token, 0600
 ├── sessions/
-│   └── bot.madeline/     # MadelineProto bot session (directory)
+│   └── bot.madeline/     # shared MadelineProto bot session (directory)
+├── user-sessions/        # per-user MadelineProto sessions (Telegram login)
 ├── db/
 │   ├── queue.sqlite
 │   ├── queue.sqlite-wal
@@ -348,7 +414,7 @@ Then verify:
 │   └── web.log
 ├── tmp/                  # remux/transcode/thumbnails
 ├── chunks/               # in-progress browser/API chunks
-├── downloads/            # URL/YouTube/web assembled files
+├── downloads/            # URL/yt-dlp/web assembled files
 ├── web-sessions/         # PHP session files
 └── watch-state.json      # watcher de-duplication state (if watcher used)
 ```
@@ -361,11 +427,13 @@ pkill -f '^php bin/daemon.php$' || true
 rsync -a /home/tgapp/.tgapp/ /backup/tgapp-runtime/
 ```
 
-Minimum backup for a rebuild: `.env`, `sessions/`, `db/`, `watch-state.json` if used, and the
-standalone `bin/yt-dlp`. `SECRETS.txt` is useful until the password/token is stored elsewhere.
+Minimum backup for a rebuild: `.env`, `sessions/`, `user-sessions/`, `db/`,
+`watch-state.json` if used, and the standalone `bin/yt-dlp`. `SECRETS.txt` is useful until the
+password/token is stored elsewhere.
 
-The Telegram session is recoverable with `BOT_TOKEN`; no phone login is needed. If you lose
-the session, run `bin/login.php` again.
+The shared bot session is recoverable with `BOT_TOKEN`; no phone login is needed. If you lose
+it, run `bin/login.php` again. Per-user sessions can be recreated by signing in again at
+`/telegram`.
 
 ## 6. Code map
 
@@ -375,24 +443,29 @@ the session, run `bin/login.php` again.
 | `bot/Bot.php` | MadelineProto event handler, admin commands, 2-second queue cron, watcher, heartbeat, pruning |
 | `bot/UploadService.php` | Job processing: target resolution, Telegram re-send, source processing, probe/remux/transcode, upload |
 | `src/Config.php` | `.env` loading, runtime paths, validation helpers, watcher settings |
-| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v3 |
-| `src/Queue.php` | Job/upload/target queue, claim transaction, retry/cancel, stats, public job shape |
-| `src/TargetRegistry.php` | Resolves channel titles through Bot API `getChat`; fills the web picker |
-| `src/SourceResolver.php` | Resolves local, web, URL, YouTube, and Telegram sources |
+| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v4 |
+| `src/Queue.php` | Job/upload/target queue, claim transaction, retry/cancel, stats, user-scoped job shape |
+| `src/Users.php` | Telegram users and `user_channels`; pending/active/suspended and ready/needs_bot states |
+| `src/TelegramLogin.php` | Per-user phone/code/2FA login, MadelineProto session storage, admin-channel discovery |
+| `src/BotApi.php` | Bot API `getMe`, `getChat`, `getChatMember`; verifies the shared bot is a channel admin |
+| `src/TargetRegistry.php` | Resolves channel titles through Bot API `getChat`; fills the owner picker |
+| `src/SourceResolver.php` | Resolves local, web, URL, yt-dlp, and Telegram sources |
 | `src/MediaProbe.php` | ffprobe metadata, compatibility rules, thumbnail, remux, transcode, MIME detection |
 | `src/Util.php` | JSON/HTML escaping, URL validation, SSRF guard, async download, async process runner |
-| `src/Web/App.php` | Web login/session/CSRF, dashboard, internal web API, `/api/v1`, chunked uploads |
+| `src/Web/App.php` | Owner/user auth, `/setup`, `/telegram`, `/channels`, `/users`, dashboard, internal web API, `/api/v1`, chunked uploads, restart-worker action |
 | `assets/app.js` | Dashboard polling, chunked upload client, URL form, channel picker, cancel/retry |
 | `assets/app.css` | Dashboard styling |
-| `bin/setup.php` | Creates runtime directories, `.env`, `SECRETS.txt` |
+| `bin/setup.php` | CLI fallback that creates runtime directories, `.env`, `SECRETS.txt`; `/setup` is preferred |
 | `bin/check.php` | Environment/database/session/daemon health check |
 | `bin/daemon.php` | MadelineProto bot daemon entrypoint (systemd target) |
 | `bin/login.php` | Bot-token login/session verification |
-| `bin/enqueue.php` | CLI job queueing (`local`, `url`, `youtube`) |
+| `bin/enqueue.php` | CLI job queueing (`local`, `url`, `ytdlp`) |
 | `bin/targets.php` | Refreshes the web channel picker cache without restarting the daemon |
 | `bin/hash-password.php` | Generates and optionally writes `WEB_PASSWORD_HASH` |
-| `deploy/tgapp.service` | systemd unit |
+| `deploy/tgapp.service` | systemd unit template (`Restart=always`) |
+| `deploy/casaos-compose.yml` | CasaOS `web` + `worker` stack using the prebuilt GHCR image |
 | `deploy/nginx-tg.conf` | Optional nginx pretty-route snippet and internal-dir denials |
+| `.github/workflows/docker-image.yml` | Multi-arch GHCR build/push (`linux/amd64`, `linux/arm64`) |
 | `docs/API.md` | Full HTTP API reference and curl examples |
 | `.env.example` | Canonical config template |
 
@@ -402,6 +475,7 @@ the session, run `bin/login.php` again.
 | --- | --- |
 | `APP_URL` | `https://tg.example.com/tg`; controls base path and cookie path |
 | `TGAPP_RUNTIME` | `/home/tgapp/.tgapp`; must be the same for web and CLI |
+| `USER_SESSION_DIR` | `/home/tgapp/.tgapp/user-sessions`; per-user Telegram sessions created by `/telegram` |
 | `MAX_FILE_BYTES` | `2147483648` (2 GB); keep at/below the MTProto bot ceiling |
 | `WEB_CHUNK_SIZE` | `1048576` (1 MiB); capped at 16 MiB by `Config` |
 | `UPLOAD_PARALLEL_CHUNKS` | `8` |
@@ -412,10 +486,12 @@ the session, run `bin/login.php` again.
 | `AUTO_TRANSCODE` | `true`; H.264/AAC transcode keeps incompatible video playable (CPU-heavy) |
 | `SPLIT_LARGE` | `false`; **currently not implemented** |
 | `KEEP_SOURCES` | `false`; if false, downloaded/web temp files are deleted after job completion |
-| `ALLOW_YOUTUBE` | `true` |
+| `ALLOW_YTDLP` | `true` (`ALLOW_YOUTUBE` is still read as a fallback) |
 | `ALLOW_PRIVATE_URLS` | `false`; keep false on an untrusted host (SSRF protection) |
-| `TARGET_CHANNELS` | comma/space-separated channel IDs or `@usernames` shown in the web picker; titles come from Bot API `getChat` |
-| `WEB_PASSWORD` | optional plaintext login password; convenient as a Docker/Compose variable and takes precedence over `WEB_PASSWORD_HASH` |
+| `TARGET_CHANNELS` | comma/space-separated channel IDs or `@usernames` shown in the owner picker; titles come from Bot API `getChat` |
+| `ADMIN_IDS` | comma-separated Telegram **user** IDs allowed to control the bot; never put channel IDs here |
+| `ALLOW_TELEGRAM_SIGNUP` | `true`; enables `/telegram` registration. New users are still `pending` until the owner approves them at `/users` |
+| `WEB_PASSWORD` | optional plaintext login password; convenient as a Docker/Compose variable (and the setup wizard) and takes precedence over `WEB_PASSWORD_HASH` |
 | `WEB_PASSWORD_HASH` | generated hash used when `WEB_PASSWORD` is empty |
 | `ALLOWED_LOCAL_ROOTS` | `/home/tgapp`; local/watch/CLI paths must resolve inside this |
 | `YTDLP_BIN` | use `/home/tgapp/.tgapp/bin/yt-dlp`, not the distro binary |
@@ -431,18 +507,20 @@ the session, run `bin/login.php` again.
 After changing `.env`, restart the daemon. PHP-FPM reads `.env` per request, so web-side
 settings usually take effect without an FPM restart.
 
-## 8. Database schema (v3)
+## 8. Database schema (v4)
 
 SQLite file: `/home/tgapp/.tgapp/db/queue.sqlite`
 
 | Table | Purpose |
 | --- | --- |
-| `jobs` | one upload job; status, source, one or more targets, progress, file metadata, `file_id`, retry state, informational `note` (codec/remux/transcode/fallback reason) |
+| `jobs` | one upload job; status, source, `user_id`, one or more targets, progress, file metadata, `file_id`, retry state, informational `note` (codec/remux/transcode/fallback reason) |
 | `chat_settings` | per-chat default target(s) set by `/target` |
-| `targets` | channel picker cache: `peer_id`, resolved `title`, optional `username`, `updated_at` |
-| `uploads` | in-progress browser/API chunk upload sessions |
+| `targets` | owner channel picker cache: `peer_id`, resolved `title`, optional `username`, `updated_at` |
+| `uploads` | in-progress browser/API chunk upload sessions, scoped by `user_id` |
+| `users` | Telegram panel accounts: `telegram_id`, phone/name/username, `status`, `session_path`, login timestamps. Owner id `0` is implicit and not stored |
+| `user_channels` | per-user admin channels: `peer_id`, title/username, `ready`/`needs_bot` status, `checked_at` |
 | `login_attempts` | web login rate limiting by IP |
-| `meta` | daemon heartbeat and PID |
+| `meta` | daemon heartbeat/PID and `daemon_restart_requested` |
 
 Job statuses:
 
@@ -453,14 +531,25 @@ with `failed` or `canceled` as terminal outcomes.
 multiple web requests are safe, but only one daemon should run.
 
 Schema versions: v1 is the initial schema; v2 adds `jobs.note`; v3 adds the `targets` channel
-picker cache (`PRAGMA user_version = 3`). If you add columns/tables, add a new migration step
-instead of editing the initial schema only.
+picker cache; v4 adds `users`, `user_channels`, and `user_id` on `jobs`/`uploads`
+(`PRAGMA user_version = 4`). If you add columns/tables, add a new migration step instead of
+editing the initial schema only.
+
+User statuses: `pending` (new registration, no access), `active` (approved), `suspended`
+(blocked). Channel statuses: `needs_bot` (bot not verified as admin) and `ready` (verified
+through Bot API `getChatMember` with `can_post_messages`).
 
 Useful inspection commands:
 
 ```bash
 sqlite3 /home/tgapp/.tgapp/db/queue.sqlite \
-  'select id,status,source_type,file_name,progress,error from jobs order by id desc limit 10;'
+  'select id,user_id,status,source_type,file_name,progress,error from jobs order by id desc limit 10;'
+
+sqlite3 /home/tgapp/.tgapp/db/queue.sqlite \
+  'select id,telegram_id,username,status,last_login_at from users order by id;'
+
+sqlite3 /home/tgapp/.tgapp/db/queue.sqlite \
+  'select user_id,peer_id,title,status from user_channels order by user_id;'
 
 sqlite3 /home/tgapp/.tgapp/db/queue.sqlite \
   'select key,value from meta;'
@@ -468,23 +557,31 @@ sqlite3 /home/tgapp/.tgapp/db/queue.sqlite \
 
 ## 9. Bot commands
 
-All commands are restricted to `ADMIN_IDS`.
+Admin commands are restricted to `ADMIN_IDS` (Telegram **user** IDs). `/id` replies to any
+sender; other commands from unknown users get “Not authorized”. Media/messages from unknown
+users are ignored unless they contain an explicit command. Approved Telegram users use the
+web panel (`/channels`) to discover their own channels; the bot commands below are the owner
+control path.
 
 | Command | Action |
 | --- | --- |
+| `/start` or `/help` | Show the help text |
 | `/target <name\|id>[, ...]` | Set one or more targets for this chat; `/target` alone shows current |
 | `/channels` or `/targets` | Refresh/list known channels with titles and IDs |
-| `/upload <url> \| <caption>` | Queue direct URL/YouTube link |
+| `/upload <url> \| <caption>` | Queue a direct URL or a `yt-dlp`-supported page; in a channel/group with no saved `/target`, uploads back to that same chat |
 | `/upload --document <url> \| <caption>` | Force document |
 | `/queue` or `/jobs` | Show ten most recent jobs |
 | `/status <id>` | Show one job |
 | `/cancel <id>` | Cancel a queued/running job |
 | `/retry <id>` | Retry a failed/canceled job |
-| `/id` | Show chat, sender, message IDs |
-| `/help` | Help text |
+| `/id` | Show chat, sender, message IDs (available to any sender) |
 
-Sending/forwarding a video, GIF, round video, or document queues it. The media caption becomes
-the Telegram caption.
+In the bot's private chat, sending/forwarding a video, audio file (`Audio`/`Voice` media or
+an audio document), GIF, round video, or document queues it; the media caption becomes the
+Telegram caption. Media posted in channels/groups is ignored silently (no queued duplicate,
+no "Unsupported media type" reply) — only explicit commands such as `/upload` act there.
+Audio-only local/web/URL files are sent with `sendAudio` in `auto` kind, or with
+`kind=audio`.
 
 Targets can be `@username`, a numeric ID such as `-100...`, or a `t.me` link; the bot
 normalizes common forms. Multiple targets are comma/space separated. The bot must be a
@@ -503,17 +600,32 @@ Examples:
 
 ```text
 /tg/index.php?r=%2Flogin
+/tg/index.php?r=%2Fsetup
+/tg/index.php?r=%2Ftelegram
+/tg/index.php?r=%2Fchannels
 /tg/index.php?r=%2Fapi%2Fv1%2Fhealth
 /tg/index.php?r=%2Fapi%2Fv1%2Fjobs%2F42
 ```
 
-### `/api/v1` (Bearer token)
+Web pages:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/` | Dashboard (owner or approved Telegram user) |
+| `GET/POST` | `/login` | Owner password login |
+| `POST` | `/logout` | End session (CSRF required) |
+| `GET/POST` | `/setup` | First-run/password/Telegram config, owner only; includes **Restart worker** |
+| `GET/POST` | `/telegram` | Telegram phone → code → optional 2FA sign-in |
+| `GET/POST` | `/channels` | User’s admin channels + refresh; owner is redirected to `/setup` |
+| `GET/POST` | `/users` | Owner user approval/suspend/delete |
+
+### `/api/v1` (Bearer token, owner scope)
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | unauthenticated minimal health |
 | `GET` | `/api/v1/health` | authenticated health, tools, queue, config |
-| `POST` | `/api/v1/jobs` | queue URL/YouTube job |
+| `POST` | `/api/v1/jobs` | queue URL/yt-dlp job |
 | `GET` | `/api/v1/jobs` | list jobs (`limit`, `offset`, `status`) |
 | `GET` | `/api/v1/jobs/<id>` | job details |
 | `GET` | `/api/v1/jobs/<id>/wait` | long-poll up to ~55s |
@@ -524,7 +636,9 @@ Examples:
 | `POST` | `/api/v1/uploads/<id>/complete` | assemble and queue |
 | `DELETE` | `/api/v1/uploads/<id>` | discard upload |
 
-Authentication: `Authorization: Bearer <API_TOKEN>` or `X-API-Token`.
+Authentication: `Authorization: Bearer <API_TOKEN>` or `X-API-Token`. API v1 is treated as
+owner scope (`user_id = 0`), so it can see/queue all targets; per-user scoping applies to the
+web session API.
 
 ### Internal web API (session + CSRF)
 
@@ -561,7 +675,9 @@ pre-existing `file_id`**; forwarding media to the bot is the supported re-send p
 
 Keep these when rebuilding or refactoring:
 
-- **Bot token only.** MadelineProto logs in with `BOT_TOKEN`; no phone/user session.
+- **Uploads use the shared bot token only.** The worker’s MadelineProto upload session logs
+  in with `BOT_TOKEN`. Optional `/telegram` user sessions are for channel discovery and never
+  perform uploads.
 - **Telegram re-send uses an explicit `inputDocument`.** MadelineProto's high-level
   `BotApiFileId` path produced `MEDIA_INVALID`. `UploadService::sendTelegramFileId()` decodes
   the Bot API file ID and sends `messages.sendMedia` with `inputDocument`. The re-sent media is
@@ -608,6 +724,47 @@ Keep these when rebuilding or refactoring:
   stale after 15s and recovers stale jobs after 300s.
 - **The web session cookie path** is `APP_URL`'s path (`/tg`). Changing `APP_URL` changes the
   cookie path and generated links.
+- **Setup is owner-only and writes `.env`.** `/setup` edits the runtime file; `index.php`/`App`
+  calls `Config::resetInstance()` so changes apply on the next request without an FPM restart.
+  The worker still needs a restart for path/config changes, hence the restart button.
+- **Telegram users are separate from the bot.** `/telegram` performs phone/code/2FA login and
+  stores a per-user MadelineProto session in `user-sessions/`; uploads still go through the
+  shared bot token/session. This is discovery/login only, not a second uploader.
+- **New users are pending.** `Users::create()` inserts `pending`; `/users` approval changes
+  it to `active`. Suspended users are logged out and cannot queue. Do not auto-approve public
+  signups on an untrusted host.
+- **Per-user channels are verified, not trusted.** `/channels` lists channels where the user
+  is an admin, then `BotApi::isBotAdmin()` marks each `ready` only when `getChatMember`
+  confirms the bot can post. Non-owner jobs to `needs_bot`/unknown channels are rejected.
+- **API v1 is owner-scoped.** `App::$apiMode` bypasses Telegram-user scoping; keep the bearer
+  token private. The web session API enforces the current user id.
+- **Restart worker is a flag, not a kill.** The web writes `daemon_restart_requested`; the
+  daemon checks it between queue ticks and exits when no job is running. A supervisor
+  (`Restart=always` or Docker restart policy) starts it again. A bare daemon will stay down.
+- **One worker per bot token.** The shared bot session is locked. Stop the host service before
+  starting the CasaOS worker (or use a separate bot token).
+- **Prebuilt images are the CasaOS path.** CI publishes `ghcr.io/ciabutas/tgu` for amd64/arm64;
+  CasaOS pulls it. Local builds are for development only.
+- **MadelineProto v8 sessions are directories.** Session checks accept `*.madeline`
+  directories; there is no `API::serialize()` to call. The daemon forces the file logger to
+  an absolute path because the default logger can crash-loop under systemd/Docker.
+- **Per-user channel peer IDs must not be double-prefixed.** Normalize `-100...` IDs once;
+  a value like `-100-1001234567890` is invalid and will fail target resolution.
+- **URL Auto mode falls back to yt-dlp.** Direct download is attempted first; HTML responses
+  or direct HTTP failures retry with `yt-dlp` when `ALLOW_YTDLP=true`. `ALLOW_YOUTUBE` is a
+  legacy alias. Some sites need `YTDLP_COOKIES`. Wrapper pages that embed another video
+  (for example `<source type="video/youtube">`) can make yt-dlp fail with an "unsafe
+  extension" error; the resolver then asks yt-dlp for the embedded URL it selected and
+  retries against that URL.
+- **Bot `/upload` jobs queued in a channel/group target that same chat** unless `/target`
+  was saved for the chat; private chats use `DEFAULT_TARGET`, and direct media only queues
+  from the private chat. Status/failure text is not edited into
+  channels/groups — the temporary queued notice is deleted on completion/failure when the
+  bot can delete it, and the original `/upload` command post (`command_chat_id` /
+  `command_message_id` in `source_meta`) is deleted after a successful upload. Errors stay
+  in the web panel/logs. Internal reports go only to positive (user) report-peer IDs.
+- **CSP-safe UI only.** Do not add inline `style="..."` or inline scripts; use classes in
+  `assets/app.css` and handlers in `assets/app.js`, otherwise the app CSP blocks them.
 
 ## 12. Troubleshooting matrix
 
@@ -623,9 +780,16 @@ Keep these when rebuilding or refactoring:
 | Web channel picker is empty | `TARGET_CHANNELS` empty, Bot API unreachable, or targets table not refreshed | Set `TARGET_CHANNELS`, run `php bin/targets.php` or bot `/channels` |
 | Job sent twice after retry | multi-target partial failure then retried | Check the job `error`/`note`; remove already-delivered targets before retry |
 | `MEDIA_INVALID` on re-send | expired `file_reference` or high-level `BotApiFileId` path | Keep `inputDocument` path; re-fetch/forward the media again |
-| Video arrives as a document | codec/container not Telegram-compatible (often AV1/VP9/Opus from YouTube) | Keep `AUTO_REMUX=true` and `AUTO_TRANSCODE=true`; `yt-dlp` now prefers H.264/AAC; the job `note`/panel explains the fallback |
-| YouTube fails | outdated `yt-dlp`, missing cookies, region/age restriction | Update standalone `yt-dlp`; set `YTDLP_COOKIES` |
-| Daemon offline in panel | service stopped, session lock, or stale heartbeat | `systemctl status tgapp`; check logs; ensure no second daemon |
+| Video arrives as a document | codec/container not Telegram-compatible (often AV1/VP9/Opus from YouTube) | Keep `AUTO_REMUX=true` and `AUTO_TRANSCODE=true`; `yt-dlp` prefers H.264/AAC where available; the job `note`/panel explains the fallback |
+| yt-dlp site fails | outdated `yt-dlp`, missing cookies, region/age/login restriction | Update standalone `yt-dlp`; set `YTDLP_COOKIES`; keep `ALLOW_YTDLP=true` |
+| CasaOS worker offline after deploy | old image without the fix, missing `/data/.env`, stale bot session, or host worker owns the token | Pull a current `ghcr.io/ciabutas/tgu`, check `/setup`, inspect `docker logs tg-uploader-worker`, stop the host worker |
+| Setup **Restart worker** leaves it down | no supervisor (bare `php bin/daemon.php`) | Use systemd `Restart=always` or Docker restart policy; then start the worker |
+| Telegram user stays pending | new registrations require owner approval | Open `/users` as owner and click **Approve** |
+| User sees `add bot as admin` | Bot API could not verify `getChatMember` or bot lacks post permission | Add the bot as channel admin with “Post messages”, then click **Refresh channels** |
+| User cannot queue to a channel | channel is `needs_bot`, not in `user_channels`, or user is suspended | Refresh `/channels`, verify bot admin, approve/unsuspend the user |
+| Bot replies “Not authorized” | sender is not in `ADMIN_IDS` (or a channel ID was put there) | Put only Telegram **user** IDs in `ADMIN_IDS` and restart; `/id` still works |
+| Worker crash-loops on MadelineProto logger | v8 logger path under systemd/Docker | Keep the absolute `Logger::FILE_LOGGER` path and guarded `mkdir` in `bin/daemon.php` |
+| Daemon offline in panel | service stopped, session lock, or stale heartbeat | `systemctl --user status tgapp` (or `systemctl status tgapp`); check logs; ensure no second daemon |
 | `database is locked` | multiple daemons or NFS/unsafe storage | Run one daemon; keep SQLite on local disk |
 | CLI warning `JIT is incompatible ... JIT disabled` | Xdebug loaded in PHP 8.4 CLI + OPcache JIT buffer | Add `/etc/php/8.4/cli/conf.d/99-no-jit.ini` with `opcache.jit=disable` and `opcache.jit_buffer_size=0`; or disable Xdebug for CLI |
 | `hash-password.php --write` corrupts hash | old `preg_replace` with `$` backreferences | Keep the `preg_replace_callback` implementation |
@@ -655,9 +819,17 @@ The warning is harmless; JIT is simply disabled.
 ## 13. Logs and monitoring
 
 ```bash
-# systemd
+# systemd (system unit)
 journalctl -u tgapp -f
 journalctl -u tgapp -n 100 --no-pager
+
+# systemd (per-user unit)
+journalctl --user -u tgapp -f
+journalctl --user -u tgapp -n 100 --no-pager
+
+# Docker/CasaOS
+docker logs -f tg-uploader-worker
+docker logs -f tg-uploader-web
 
 # app logs
 tail -f /home/tgapp/.tgapp/logs/daemon.log
@@ -668,6 +840,7 @@ tail -f /home/tgapp/.tgapp/logs/web.log
 # health
 php bin/check.php
 curl -fsS 'https://tg.example.com/tg/index.php?r=%2Fhealth'
+curl -fsS 'http://<casaos-ip>:8035/tg/index.php?r=%2Fhealth'
 ```
 
 Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
@@ -680,28 +853,41 @@ Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
 - [ ] `ALLOW_PRIVATE_URLS=false` unless the host is fully trusted.
 - [ ] `ALLOWED_LOCAL_ROOTS` is as narrow as practical.
 - [ ] nginx denies `/tg/bin/`, `/tg/src/`, `/tg/bot/`, `/tg/vendor/`, `/tg/deploy/`, `/tg/docs/`.
-- [ ] Only one daemon uses the MadelineProto session.
+- [ ] Only one daemon/worker uses the bot token and MadelineProto session.
+- [ ] `ADMIN_IDS` contains only Telegram user IDs (no channel IDs, no duplicates).
+- [ ] `WEB_PASSWORD` is strong and not the generated default; rotate if leaked.
+- [ ] `ALLOW_TELEGRAM_SIGNUP` is intentional; the owner reviews pending users at `/users`.
+- [ ] API v1 bearer token is private; `/api/v1` is owner-scoped.
 - [ ] `API_TOKEN` is rotated if it leaks.
 - [ ] `WEB_PASSWORD_HASH` is regenerated with `bin/hash-password.php` if it leaks.
-- [ ] Backups include `.env`, session, SQLite DB, and `watch-state.json` if used.
-- [ ] `yt-dlp` is updated when YouTube extraction breaks.
+- [ ] Backups include `.env`, `sessions/`, `user-sessions/`, SQLite DB, and `watch-state.json` if used.
+- [ ] CasaOS is running a current `ghcr.io/ciabutas/tgu` image, not a local/old build.
+- [ ] No real tokens, password hashes, API hashes, bot tokens, or private channel IDs are committed.
+- [ ] UI changes use CSP-safe classes (no inline styles/scripts).
+- [ ] `yt-dlp` is updated when a site's extractor breaks.
 
 ## 15. Rebuild verification checklist
 
 - [ ] `composer install` succeeds with PHP 8.3+ 64-bit.
 - [ ] `php bin/check.php` reports `0 failure(s), 0 warning(s)`.
 - [ ] `php bin/login.php` logs in as the bot.
-- [ ] `systemctl is-active tgapp` returns `active`.
+- [ ] `systemctl is-active tgapp` or `systemctl --user is-active tgapp` returns `active`.
 - [ ] `/health` returns `ok: true` and a fresh daemon heartbeat.
 - [ ] `/api/v1/health` works with the Bearer token.
-- [ ] Web login works at `https://tg.example.com/tg/`.
+- [ ] Web login works at `https://tg.example.com/tg/` (or CasaOS port 8035).
+- [ ] `/setup` saves config; **Restart worker** brings the worker back online.
+- [ ] Telegram `/telegram` login registers a pending user; owner approves at `/users`.
+- [ ] `/channels` refresh marks bot-admin channels `ready`; others `needs_bot`.
+- [ ] Owner dashboard sees all jobs; a Telegram user sees only their own.
+- [ ] A non-owner cannot queue to an unknown or `needs_bot` channel.
 - [ ] Small browser upload completes and returns a `file_id`.
-- [ ] Bot `/start`, `/id`, `/target`, `/channels` work.
+- [ ] Bot `/start`, `/id`, `/target`, `/channels` work; unknown senders get “Not authorized”.
 - [ ] Web picker shows channel titles rather than numeric IDs.
 - [ ] Selecting two channels sends one media item to both.
 - [ ] Forwarded/sent media is re-sent to the target.
-- [ ] URL and YouTube jobs complete.
+- [ ] Direct URL, Auto, and yt-dlp jobs complete.
 - [ ] Failed job can be retried and canceled.
 - [ ] Watch a test folder queues a stable new file exactly once.
 - [ ] Target channel actually contains the uploaded media.
+- [ ] CasaOS stack pulls the GHCR image and both containers stay healthy.
 - [ ] Queue is empty or intentionally clean after smoke tests.

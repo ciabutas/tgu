@@ -260,14 +260,19 @@ final class App
             $this->error('A valid http(s) URL is required', 422);
         }
         $type = strtolower((string) ($body['type'] ?? 'auto'));
-        if (!in_array($type, ['auto', 'url', 'youtube'], true)) {
-            $this->error('type must be auto, url or youtube', 422);
+        if (!in_array($type, ['auto', 'url', 'ytdlp', 'youtube'], true)) {
+            $this->error('type must be auto, url or ytdlp', 422);
+        }
+        $auto = $type === 'auto';
+        if ($type === 'youtube') {
+            // Backwards-compatible alias for API clients.
+            $type = 'ytdlp';
         }
         if ($type === 'auto') {
-            $type = Util::isYoutubeUrl($url) ? 'youtube' : 'url';
+            $type = Util::isYoutubeUrl($url) ? 'ytdlp' : 'url';
         }
-        if ($type === 'youtube' && (!Util::isYoutubeUrl($url) || !$this->config->allowYoutube)) {
-            $this->error('YouTube mode requires a YouTube URL and ALLOW_YOUTUBE=true', 422);
+        if ($type === 'ytdlp' && !$this->config->allowYtdlp) {
+            $this->error('yt-dlp downloads are disabled (ALLOW_YTDLP=false)', 422);
         }
 
         if (!$api) {
@@ -299,8 +304,8 @@ final class App
 
         $caption = mb_substr(trim((string) ($body['caption'] ?? '')), 0, 1024);
         $kind = strtolower((string) ($body['kind'] ?? 'auto'));
-        if (!in_array($kind, ['auto', 'video', 'document', 'gif'], true)) {
-            $this->error('kind must be auto, video, document or gif', 422);
+        if (!in_array($kind, ['auto', 'video', 'audio', 'document', 'gif'], true)) {
+            $this->error('kind must be auto, video, audio, document or gif', 422);
         }
         $parseMode = strtolower((string) ($body['parse_mode'] ?? 'text'));
         if (!in_array($parseMode, ['text', 'html', 'markdown'], true)) {
@@ -314,6 +319,7 @@ final class App
         $id = $this->queue->enqueue([
             'source_type' => $type,
             'source_ref' => $url,
+            'source_meta' => $auto ? ['auto' => true] : [],
             'target_peer' => $target,
             'caption' => $caption,
             'kind' => $kind,
@@ -394,7 +400,8 @@ final class App
                 'max_file_bytes' => $this->config->maxFileBytes,
                 'chunk_size' => $this->config->chunkSize,
                 'default_target' => $this->isOwner() ? $this->config->defaultTarget : '',
-                'allow_youtube' => $this->config->allowYoutube,
+                'allow_ytdlp' => $this->config->allowYtdlp,
+                'allow_youtube' => $this->config->allowYtdlp,
                 'auto_remux' => $this->config->autoRemux,
                 'auto_transcode' => $this->config->autoTranscode,
                 'owner' => $this->isOwner(),
@@ -438,8 +445,8 @@ final class App
         }
         $caption = mb_substr(trim((string) ($body['caption'] ?? '')), 0, 1024);
         $kind = strtolower((string) ($body['kind'] ?? 'auto'));
-        if (!in_array($kind, ['auto', 'video', 'document', 'gif'], true)) {
-            $this->error('kind must be auto, video, document or gif', 422);
+        if (!in_array($kind, ['auto', 'video', 'audio', 'document', 'gif'], true)) {
+            $this->error('kind must be auto, video, audio, document or gif', 422);
         }
         $parseMode = strtolower((string) ($body['parse_mode'] ?? 'text'));
         if (!in_array($parseMode, ['text', 'html', 'markdown'], true)) {
@@ -699,7 +706,8 @@ final class App
             $data['config'] = [
                 'max_file_bytes' => $this->config->maxFileBytes,
                 'chunk_size' => $this->config->chunkSize,
-                'allow_youtube' => $this->config->allowYoutube,
+                'allow_ytdlp' => $this->config->allowYtdlp,
+                'allow_youtube' => $this->config->allowYtdlp,
             ];
         }
         Util::json($data);
@@ -1965,30 +1973,31 @@ HTML;
     <div class="card"><span class="card-label">Failed</span><strong id="statFailed">–</strong></div>
   </section>
 
-  <section class="panel destinations">
-    <h2>Destinations</h2>
-    <p class="muted">{$targetHint}</p>
-    <label>Channels
-      <select id="targetSelect" multiple size="6" hidden></select>
-    </label>
-    <p id="targetEmpty" class="muted" hidden>No channel found yet. Add the bot as an admin in Telegram.</p>
-    {$manualTarget}
-  </section>
-
   <div class="grid">
+    <section class="panel destinations">
+      <h2>Destinations</h2>
+      <p class="muted">{$targetHint}</p>
+      <label>Channels
+        <select id="targetSelect" multiple size="6" hidden></select>
+      </label>
+      <p id="targetEmpty" class="muted" hidden>No channel found yet. Add the bot as an admin in Telegram.</p>
+      {$manualTarget}
+    </section>
+
     <section class="panel">
       <h2>Upload a file</h2>
       <p class="muted">Chunked upload, {$chunkSize} bytes per request. The file is assembled outside the web root.</p>
       <form id="fileForm">
         <label class="dropzone" id="dropzone">
           <input type="file" id="fileInput" multiple>
-          <span id="fileLabel">Choose videos or documents, or drop them here</span>
+          <span id="fileLabel">Choose videos, audio or documents, or drop them here</span>
         </label>
         <div class="row">
           <label>Kind
             <select id="kindInput">
-              <option value="auto">Auto (video when compatible)</option>
+              <option value="auto">Auto (video/audio when compatible)</option>
               <option value="video">Video</option>
+              <option value="audio">Audio</option>
               <option value="document">Document</option>
               <option value="gif">GIF</option>
             </select>
@@ -2007,7 +2016,7 @@ HTML;
 
     <section class="panel">
       <h2>Queue a URL</h2>
-      <p class="muted">Direct HTTP video or YouTube link. YouTube uses yt-dlp on the server.</p>
+      <p class="muted">Direct media URL or any page supported by yt-dlp (YouTube, Vimeo, TikTok, X, and many other sites).</p>
       <form id="urlForm">
         <label>URL
           <input type="url" id="urlInput" placeholder="https://…" required>
@@ -2018,15 +2027,16 @@ HTML;
         <div class="row">
           <label>Type
             <select id="urlType">
-              <option value="auto">Auto</option>
-              <option value="url">Direct URL</option>
-              <option value="youtube">YouTube (yt-dlp)</option>
+              <option value="auto">Auto (direct file or yt-dlp)</option>
+              <option value="url">Direct file URL</option>
+              <option value="ytdlp">yt-dlp (YouTube, Vimeo, …)</option>
             </select>
           </label>
           <label>Kind
             <select id="urlKind">
               <option value="auto">Auto</option>
               <option value="video">Video</option>
+              <option value="audio">Audio</option>
               <option value="document">Document</option>
             </select>
           </label>

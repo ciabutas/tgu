@@ -72,6 +72,7 @@ main { margin: 0 auto; max-width: 1180px; padding: 1.25rem; }
 .card strong { display: block; font-size: 1.4rem; margin-top: 0.15rem; }
 
 .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.grid > .panel { margin-bottom: 0; }
 
 .panel {
   background: var(--bg2);

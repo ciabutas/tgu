@@ -55,7 +55,7 @@ final class Config
         public readonly bool $autoTranscode,
         public readonly bool $splitLarge,
         public readonly bool $keepSources,
-        public readonly bool $allowYoutube,
+        public readonly bool $allowYtdlp,
         public readonly bool $allowPrivateUrls,
         public readonly string $ytdlpBin,
         public readonly string $ytdlpCookies,
@@ -140,6 +140,10 @@ final class Config
         }
         $targetChannels = array_values(array_unique($targetChannels));
 
+        // ALLOW_YTDLP is the current name; ALLOW_YOUTUBE is kept as a fallback
+        // so existing .env files continue to work.
+        $allowYtdlp = self::boolEnv('ALLOW_YTDLP', self::boolEnv('ALLOW_YOUTUBE', true));
+
         $defaultWatchExtensions = 'mp4,mkv,webm,mov,avi,m4v,ts,mpg,mpeg,gif,mp3,m4a,flac,ogg,opus,wav,jpg,jpeg,png,pdf,zip';
         $watchExtensions = [];
         foreach (preg_split('/[\s,]+/', strtolower(self::stringEnv('WATCH_EXTENSIONS', $defaultWatchExtensions))) ?: [] as $ext) {
@@ -189,7 +193,7 @@ final class Config
             autoTranscode: self::boolEnv('AUTO_TRANSCODE', true),
             splitLarge: self::boolEnv('SPLIT_LARGE', false),
             keepSources: self::boolEnv('KEEP_SOURCES', false),
-            allowYoutube: self::boolEnv('ALLOW_YOUTUBE', true),
+            allowYtdlp: $allowYtdlp,
             allowPrivateUrls: self::boolEnv('ALLOW_PRIVATE_URLS', false),
             ytdlpBin: self::stringEnv('YTDLP_BIN', '/usr/bin/yt-dlp'),
             ytdlpCookies: self::stringEnv('YTDLP_COOKIES', ''),

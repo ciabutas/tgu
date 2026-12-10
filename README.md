@@ -11,9 +11,9 @@ web panel/API.
 
 - Large uploads through MTProto (up to the 2 GB bot ceiling).
 - Five input paths:
-  - send or forward a video/GIF/document to the bot
+  - send or forward a video, audio file, GIF, or document to the bot in its private chat
   - queue a direct HTTP(S) URL
-  - queue a YouTube URL (downloaded with `yt-dlp`)
+  - queue a page supported by `yt-dlp` (YouTube, Vimeo, TikTok, X, and many other sites)
   - upload from the browser with chunked requests
   - watch one or more local folders and queue new files automatically
 - Queue stored in SQLite, with retries, cancellation, stale-job recovery, and progress.
@@ -307,7 +307,7 @@ Important values:
 | `WEB_CHUNK_SIZE` | Browser upload chunk size; default 1 MiB |
 | `AUTO_REMUX` | Remux compatible codecs into MP4 without re-encoding |
 | `AUTO_TRANSCODE` | Transcode incompatible video to H.264/AAC (slow; default `true`) |
-| `ALLOW_YOUTUBE` | Enable/disable `yt-dlp` jobs |
+| `ALLOW_YTDLP` | Enable/disable `yt-dlp` jobs (YouTube and other supported sites); `ALLOW_YOUTUBE` is still read as a fallback |
 | `ALLOWED_LOCAL_ROOTS` | Directories accepted by CLI/local/watch jobs |
 | `WATCH_DIRS` | Comma/space-separated folders to watch; empty disables the watcher |
 | `WATCH_TARGET` | Target for watched files; falls back to `DEFAULT_TARGET` |
@@ -341,7 +341,13 @@ From the bot, set one or more targets for the current chat:
 ```
 
 `/channels` lists the known channels with their titles and IDs. Per-chat targets are saved in
-SQLite. Jobs created with two or more targets download/prepare the file once and send it to
+SQLite. If a chat has no saved `/target`, an `/upload` command sent in a channel/group
+uploads back to that same chat (plain media posts there are ignored); a private bot chat
+falls back to `DEFAULT_TARGET`. Progress
+and failure notices are not posted into channels/groups (the temporary queued notice is
+removed when the job finishes and the original `/upload` command post is removed after a
+successful upload, where the bot has delete permission); check the web panel or
+logs for errors. Jobs created with two or more targets download/prepare the file once and send it to
 each target. The job table displays channel titles when they are known.
 
 ### Watched folders
@@ -401,15 +407,17 @@ sudo systemctl reload nginx
 
 ## Bot usage
 
-Send a video, GIF, or document directly to the bot (or forward one) to queue it. The media
-caption becomes the Telegram caption. All commands are restricted to `ADMIN_IDS`.
+In the private chat with the bot, send a video, audio file, GIF, or document (or forward
+one) to queue it. Media posted in channels/groups is ignored silently — it is those chats'
+own content, not a queue request; use `/upload` there instead. The media caption becomes
+the Telegram caption. All commands are restricted to `ADMIN_IDS`.
 
 | Command | Description |
 | --- | --- |
 | `/target <name\|id>[, ...]` | Set one or more default upload targets for this chat |
 | `/target` | Show the current target(s) |
 | `/channels` | List known channels; refreshes the web picker |
-| `/upload <url> \| <caption>` | Queue a direct URL or YouTube link |
+| `/upload <url> \| <caption>` | Queue a direct URL or a `yt-dlp`-supported page |
 | `/upload --document <url> \| <caption>` | Force sending as a document |
 | `/queue` or `/jobs` | Show the ten most recent jobs |
 | `/status <id>` | Show details for one job |
@@ -458,7 +466,7 @@ For video jobs the worker probes the file and decides:
 4. Otherwise it falls back to `sendDocument`; the job note explains why.
 5. `gif` uses `sendGif` when the source is compatible; otherwise it degrades to a document.
 
-`yt-dlp` prefers H.264/AAC MP4 streams so YouTube jobs normally stream without transcoding.
+For YouTube, `yt-dlp` prefers H.264/AAC MP4 streams so the result normally streams without transcoding.
 Transcoding is CPU-heavy and can take a long time for large files; set
 `AUTO_TRANSCODE=false` if you prefer documents for incompatible codecs.
 
@@ -551,9 +559,10 @@ Run `php bin/targets.php` (host) or `docker compose exec worker php bin/targets.
 it, and make sure `TARGET_CHANNELS` contains valid IDs or `@usernames` for channels where the
 bot is a member/admin. `/channels` in the bot triggers the same refresh.
 
-**YouTube fails.**
-Check that `yt-dlp` is installed and current. For age/region-restricted videos, export cookies
-and set `YTDLP_COOKIES` to the cookie file path. Keep `ALLOW_YOUTUBE=true`.
+**yt-dlp site fails.**
+Check that `yt-dlp` is installed and current, and keep `ALLOW_YTDLP=true`. For age/region/login
+restricted sites, export cookies and set `YTDLP_COOKIES` to the cookie file path. Update
+`yt-dlp` when a site changes its extractor.
 
 **Upload limit.**
 MTProto bot accounts are limited to 2 GB per file. Keep `MAX_FILE_BYTES` at or below
@@ -574,7 +583,7 @@ src/Config.php            .env and runtime path loading
 src/Database.php          SQLite schema
 src/Queue.php             Job/upload/target queue
 src/TargetRegistry.php    Resolves channel titles for the web picker
-src/SourceResolver.php    URL, YouTube, local, and web sources
+src/SourceResolver.php    URL, yt-dlp, local, and web sources
 src/MediaProbe.php        ffprobe/ffmpeg integration
 src/Util.php              HTTP download, process, and URL helpers
 src/Web/App.php           Web panel, session auth, web API, v1 API
