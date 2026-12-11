@@ -67,6 +67,8 @@ final class Config
         public readonly int $uploadRetentionHours,
         public readonly string $appUrl,
         public readonly string $basePath,
+        public readonly string $googleClientId,
+        public readonly string $googleClientSecret,
         public readonly bool $debug,
     ) {
     }
@@ -216,6 +218,11 @@ final class Config
             uploadRetentionHours: max(1, self::intEnv('UPLOAD_RETENTION_HOURS', 24)),
             appUrl: $appUrl,
             basePath: $basePath,
+            // Optional Google sign-in credentials (Docker/CasaOS env vars or
+            // .env). Empty by default; Google login/linking stays hidden
+            // until both are set.
+            googleClientId: self::stringEnv('GOOGLE_CLIENT_ID', ''),
+            googleClientSecret: self::stringEnv('GOOGLE_CLIENT_SECRET', ''),
             debug: self::boolEnv('DEBUG', false),
         );
     }
@@ -249,6 +256,12 @@ final class Config
                 . '): set them in ' . $this->runtimeDir . '/.env or as environment variables'
             );
         }
+    }
+
+    /** Google sign-in is available only when both OAuth credentials are set. */
+    public function googleConfigured(): bool
+    {
+        return $this->googleClientId !== '' && $this->googleClientSecret !== '';
     }
 
     public function appPath(): string

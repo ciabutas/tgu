@@ -15,6 +15,8 @@ services:
       - API_ID=${API_ID:-}
       - API_HASH=${API_HASH:-}
       - BOT_TOKEN=${BOT_TOKEN:-}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
     init: true
     healthcheck:
       test:
@@ -52,6 +54,12 @@ services:
         - container: BOT_TOKEN
           description:
             en_us: Telegram bot token from @BotFather (optional; leave empty to use the Setup wizard). If API_ID, API_HASH and BOT_TOKEN are all filled, the initial Setup wizard can be skipped.
+        - container: GOOGLE_CLIENT_ID
+          description:
+            en_us: Google OAuth client ID (optional; leave empty to disable Google sign-in). Users can link a Google account and sign in with it. Register redirect URI http://<casaos-ip>:8035/tg/index.php?r=%2Fgoogle%2Fcallback in Google Cloud Console.
+        - container: GOOGLE_CLIENT_SECRET
+          description:
+            en_us: Google OAuth client secret (optional; must be set together with GOOGLE_CLIENT_ID, or leave both empty to disable Google sign-in).
         - container: PUID
           description:
             en_us: User ID that owns /data files (usually 1000 on CasaOS).
@@ -73,6 +81,10 @@ services:
     # No depends_on: the worker has its own credential wait loop and can start
     # independently of the web container. This avoids a failed web healthcheck
     # or a CasaOS dependency parser keeping the worker from starting.
+    # No API_ID/API_HASH/BOT_TOKEN or GOOGLE_CLIENT_* here: the web
+    # entrypoint syncs them into the shared /data/.env, and the worker wait
+    # loop re-reads that file until the credentials are present (same reason
+    # WEB_PASSWORD is web-only). PUID/PGID are needed by both entrypoints.
     deploy:
       resources:
         limits:
@@ -80,9 +92,6 @@ services:
     environment:
       - PGID=1000
       - PUID=1000
-      - API_ID=${API_ID:-}
-      - API_HASH=${API_HASH:-}
-      - BOT_TOKEN=${BOT_TOKEN:-}
     init: true
     image: ghcr.io/ciabutas/tgu:latest
     restart: unless-stopped
@@ -97,15 +106,6 @@ services:
         target: /data
     x-casaos:
       envs:
-        - container: API_ID
-          description:
-            en_us: Telegram API_ID from my.telegram.org/apps (optional; must match the web service).
-        - container: API_HASH
-          description:
-            en_us: Telegram API_HASH from my.telegram.org/apps (optional; must match the web service).
-        - container: BOT_TOKEN
-          description:
-            en_us: Telegram bot token from @BotFather (optional; must match the web service).
         - container: PUID
           description:
             en_us: User ID that owns /data files (must match the web service).
@@ -128,7 +128,9 @@ x-casaos:
       yt-dlp/URL support. Telegram credentials can be supplied as API_ID,
       API_HASH and BOT_TOKEN environment variables (empty by default); when all
       three are filled the initial Setup wizard can be skipped, otherwise open
-      the web panel and complete it. No manual .env editing needed. Stop any
+      the web panel and complete it. Optional GOOGLE_CLIENT_ID /
+      GOOGLE_CLIENT_SECRET enable Google sign-in for linked users (empty
+      disables it). No manual .env editing needed. Stop any
       host daemon using the same bot token before starting the worker.
   developer: tg-uploader
   icon: https://cdn.jsdelivr.net/gh/ciabutas/tgu@main/assets/icon.svg

@@ -47,7 +47,7 @@ Output:
 | Telegram bot | `@your_bot`; token is in the runtime `.env`. One shared bot performs all uploads. |
 | Web PHP | PHP 8.3+ FPM (the host may use 8.4); same application user as the worker on the host |
 | CLI PHP | PHP 8.3+ 64-bit |
-| yt-dlp | current standalone binary at `/home/tgapp/.tgapp/bin/yt-dlp` |
+| yt-dlp | pip `yt-dlp[default,curl-cffi]` (host: user pip `~/.local/bin/yt-dlp`; Docker: venv `/opt/yt-dlp`) |
 | Queue at last check | 34 done, 1 failed, 0 pending; daemon heartbeat fresh |
 | Watcher | disabled (`WATCH_DIRS` empty) |
 | Targets | channels where the bot is admin; owner can set `TARGET_CHANNELS`, users refresh their own list at `/channels` |
@@ -201,7 +201,7 @@ SESSION_PATH=/home/tgapp/.tgapp/sessions/bot.madeline
 USER_SESSION_DIR=/home/tgapp/.tgapp/user-sessions
 DB_PATH=/home/tgapp/.tgapp/db/queue.sqlite
 MAX_FILE_BYTES=2147483648
-YTDLP_BIN=/home/tgapp/.tgapp/bin/yt-dlp
+YTDLP_BIN=/home/tgapp/.local/bin/yt-dlp
 ALLOW_YTDLP=true
 ALLOW_TELEGRAM_SIGNUP=true
 ```
@@ -215,17 +215,25 @@ To find your Telegram user ID, start the bot and send `/id`, then put the report
 grant bot control. `/id` responds for any chat; other commands reply “Not authorized” unless
 the sender is in `ADMIN_IDS`.
 
-### 4.5 Install/update standalone yt-dlp
+### 4.5 Install/update yt-dlp (pip, with curl-cffi)
 
-The distro package is often too old. Use a current standalone binary:
+The distro package is often too old. Install from PyPI with the `default` and
+`curl-cffi` extras — curl-cffi enables TLS impersonation targets that help with
+YouTube bot checks (on top of the cookies file from Setup section 6):
 
 ```bash
-mkdir -p /home/tgapp/.tgapp/bin
-curl -fL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
-  -o /home/tgapp/.tgapp/bin/yt-dlp
-chmod 755 /home/tgapp/.tgapp/bin/yt-dlp
-/home/tgapp/.tgapp/bin/yt-dlp --version
+python3 -m pip install -U "yt-dlp[default,curl-cffi]"
+# or, isolated in a venv (same layout the Docker image uses at /opt/yt-dlp):
+python3 -m venv ~/.tgapp/yt-dlp-venv
+~/.tgapp/yt-dlp-venv/bin/pip install -U "yt-dlp[default,curl-cffi]"
+yt-dlp --version   # user pip puts the script in ~/.local/bin
 ```
+
+The Docker image does exactly this in a venv at `/opt/yt-dlp` (symlinked to
+`/usr/local/bin/yt-dlp`), pinned by the `YTDLP_VERSION` build arg
+(`yt-dlp[default,curl-cffi]==$YTDLP_VERSION`, or latest when set to `latest`);
+bookworm's Python 3.11 satisfies yt-dlp's `>=3.11` and curl-cffi ships
+cp310-abi3 manylinux wheels for amd64 + arm64.
 
 Set `YTDLP_BIN` to that path and keep `ALLOW_YTDLP=true`. For age/region/login-restricted
 sites, set `YTDLP_COOKIES` to a Netscape-format cookie file. The URL form’s **Auto** mode
@@ -356,8 +364,10 @@ CasaOS quick start:
 
 1. Import `deploy/casaos-compose.yml` (or create the two services manually) and set
    `WEB_PASSWORD` in the stack environment. Optionally also fill `API_ID`, `API_HASH`
-   and `BOT_TOKEN` (empty by default) in **both** services — when all three are set,
-   they are synced into the shared `data/.env` at startup and step 3's wizard is skipped.
+   and `BOT_TOKEN` (empty by default) in the **web** service only — the web entrypoint
+   syncs them into the shared `data/.env` at startup (step 3's wizard is then skipped)
+   and the worker reads credentials from that file, so the worker template carries no
+   copies (only `PUID`/`PGID`, which both entrypoints need).
 2. Pull and recreate from the registry:
 
 ```bash
@@ -382,8 +392,11 @@ Docker notes:
 - `WEB_PASSWORD` is passed as an environment variable and takes precedence over
   `WEB_PASSWORD_HASH`. Without it, read the generated password from `data/SECRETS.txt`.
 - `API_ID`/`API_HASH`/`BOT_TOKEN` may likewise be passed as (empty-by-default) environment
-  variables in both services; non-empty values win over `data/.env`, are synced into it
-  by the entrypoint, and skip the initial Setup wizard when all three are filled.
+  variables — in the CasaOS template on the **web** service only (the worker reads the
+  shared `data/.env` that the web entrypoint syncs; plain `docker-compose.yml` passes
+  them to both via its anchor, which is harmless). Non-empty values win over
+  `data/.env`, are synced into it by the entrypoint, and skip the initial Setup wizard
+  when all three are filled.
 - App icon: `assets/favicon.svg` (verbatim `currentColor` artwork, used by all web pages)
   and `assets/icon.svg` (same paths with `color="#54a9eb"` baked in for externally loaded
   `<img>` contexts). CasaOS `x-casaos.icon` points at
@@ -450,8 +463,9 @@ rsync -a /home/tgapp/.tgapp/ /backup/tgapp-runtime/
 ```
 
 Minimum backup for a rebuild: `.env`, `sessions/`, `user-sessions/`, `db/`,
-`watch-state.json` if used, and the standalone `bin/yt-dlp`. `SECRETS.txt` is useful until the
-password/token is stored elsewhere.
+`watch-state.json` if used, and `yt-dlp-cookies.txt` if uploaded via the wizard.
+`SECRETS.txt` is useful until the password/token is stored elsewhere. (yt-dlp itself is
+reinstalled with pip — see §4.5 — not backed up.)
 
 The shared bot session is recoverable with `BOT_TOKEN`; no phone login is needed. If you lose
 it, run `bin/login.php` again. Per-user sessions can be recreated by signing in again at
@@ -465,16 +479,17 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `bot/Bot.php` | MadelineProto event handler, admin commands, 2-second queue cron, watcher, heartbeat, pruning |
 | `bot/UploadService.php` | Job processing: target resolution, Telegram re-send, source processing, probe/remux/transcode, upload |
 | `src/Config.php` | `.env` loading, runtime paths, validation helpers, watcher settings |
-| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v4 |
+| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v5 (v5: `users.google_sub`/`google_email`) |
 | `src/Queue.php` | Job/upload/target queue, claim transaction, retry/cancel, stats, user-scoped job shape |
-| `src/Users.php` | Telegram users and `user_channels`; pending/active/suspended and ready/needs_bot states |
+| `src/Users.php` | Telegram users and `user_channels`; pending/active/suspended and ready/needs_bot states; user export/import (`exportAll`/`importAll`) |
+| `bin/export-users.php` / `bin/import-users.php` | CLI user export/import for server migrations (web equivalents on the owner `/users` page) |
 | `src/TelegramLogin.php` | Per-user phone/code/2FA login, MadelineProto session storage, admin-channel discovery |
 | `src/BotApi.php` | Bot API `getMe`, `getChat`, `getChatMember`; verifies the shared bot is a channel admin |
 | `src/TargetRegistry.php` | Resolves channel titles through Bot API `getChat`; fills the owner picker |
 | `src/SourceResolver.php` | Resolves local, web, URL, yt-dlp, and Telegram sources |
 | `src/MediaProbe.php` | ffprobe metadata, compatibility rules, thumbnail, remux, transcode, MIME detection |
 | `src/Util.php` | JSON/HTML escaping, URL validation, SSRF guard, async download, async process runner |
-| `src/Web/App.php` | Owner/user auth, `/setup`, `/telegram`, `/channels`, `/users`, dashboard, internal web API, `/api/v1`, chunked uploads, restart-worker action |
+| `src/Web/App.php` | Owner/user auth, `/setup`, `/telegram`, `/channels`, `/profile`, `/users`, dashboard, internal web API, `/api/v1`, chunked uploads, restart-worker action |
 | `assets/app.js` | Dashboard polling, chunked upload client, URL form, channel picker, cancel/retry |
 | `assets/app.css` | Dashboard styling |
 | `bin/setup.php` | CLI fallback that creates runtime directories, `.env`, `SECRETS.txt`; `/setup` is preferred |
@@ -515,10 +530,11 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `ALLOW_TELEGRAM_SIGNUP` | `true`; enables `/telegram` registration. New users are still `pending` until the owner approves them at `/users` |
 | `API_ID` / `API_HASH` / `BOT_TOKEN` | Telegram credentials; may be supplied as Docker/Compose/CasaOS environment variables (empty by default) instead of `.env` — non-empty env values take precedence, sync into `.env` at container startup, and when all three are set the initial Setup wizard is skipped |
 | `WEB_PASSWORD` | optional plaintext login password; convenient as a Docker/Compose variable (and the setup wizard) and takes precedence over `WEB_PASSWORD_HASH` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional Google sign-in (`google/auth` OAuth2); both set or both empty — empty disables Google entirely (login button, link UI and `/google` 503). Redirect URI: `APP_URL/index.php?r=%2Fgoogle%2Fcallback`. Web-only in CasaOS/Docker, synced into `.env` by `bin/setup.php` |
 | `WEB_PASSWORD_HASH` | generated hash used when `WEB_PASSWORD` is empty |
 | `ALLOWED_LOCAL_ROOTS` | `/home/tgapp`; local/watch/CLI paths must resolve inside this |
-| `YTDLP_BIN` | use `/home/tgapp/.tgapp/bin/yt-dlp`, not the distro binary |
-| `YTDLP_COOKIES` | optional Netscape cookie file for age/region-restricted videos |
+| `YTDLP_BIN` | pip-installed yt-dlp (`pip install "yt-dlp[default,curl-cffi]"`), not the distro package; in Docker it is `/usr/local/bin/yt-dlp` (venv `/opt/yt-dlp`) |
+| `YTDLP_COOKIES` | optional Netscape cookie file for age/region/bot-check-gated videos; owners upload/remove it in Setup section 6 (stored `<runtime>/yt-dlp-cookies.txt`, 0600; worker restart to apply) or set the path/env directly |
 | `WATCH_DIRS` | empty disables the watcher |
 | `WATCH_TARGET` | falls back to `DEFAULT_TARGET` |
 | `WATCH_STABLE_SECONDS` | `30`; avoids picking up partially copied files |
@@ -554,13 +570,46 @@ with `failed` or `canceled` as terminal outcomes.
 multiple web requests are safe, but only one daemon should run.
 
 Schema versions: v1 is the initial schema; v2 adds `jobs.note`; v3 adds the `targets` channel
-picker cache; v4 adds `users`, `user_channels`, and `user_id` on `jobs`/`uploads`
-(`PRAGMA user_version = 4`). If you add columns/tables, add a new migration step instead of
-editing the initial schema only.
+picker cache; v4 adds `users`, `user_channels`, and `user_id` on `jobs`/`uploads`; v5 adds
+`users.google_sub`/`users.google_email` (optional Google sign-in link, unique partial index on
+`google_sub`) (`PRAGMA user_version = 5`). If you add columns/tables, add a new migration step
+instead of editing the initial schema only.
 
 User statuses: `pending` (new registration, no access), `active` (approved), `suspended`
 (blocked). Channel statuses: `needs_bot` (bot not verified as admin) and `ready` (verified
 through Bot API `getChatMember` with `can_post_messages`).
+
+**User export/import (server migration).** `Users::exportAll()`/`importAll()` plus the
+owner **Users** page buttons and `bin/export-users.php`/`bin/import-users.php` move accounts
+to a new server without re-approval: the JSON export holds profile + status + `user_channels`
+keyed by `telegram_id` (no internal ids, no `session_path`, no sessions, no job history).
+Import matches by `telegram_id`; `upsert` updates existing accounts from the file, `skip`
+leaves them alone, invalid statuses fall back to `pending`. `finishTelegramLogin()` only
+inserts `pending` for genuinely new `telegram_id`s and `updateProfile()` never touches
+status, so an imported `active` user signs in (phone/code once, new session) and keeps
+access and channels. Treat export files as secrets (phone numbers).
+
+**Google sign-in (optional).** `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` (env, `.env`, or Setup
+wizard step 5; both or neither, empty = off) enable `google/auth` OAuth2: an `active` Telegram
+user links Google from Profile (`/profile`), then `/google` signs them in by
+Google `sub` (`users.google_sub`, unique) — same account/status/channels, migration-safe via the
+export above (`google_sub`/`google_email` ride along; a sub owned by another local user is
+dropped on import). Redirect URI is `APP_URL/index.php?r=%2Fgoogle%2Fcallback` (state stored in
+session, verified in callback). Unconfigured ⇒ no login button/link UI and `/google` renders the
+login page with 503. No refresh tokens are stored; identity comes from the userinfo `sub`/`email`
+right after the code exchange. The owner password login is unaffected.
+
+**Profile + account deletion.** `/profile` (Telegram users only; dashboard nav) shows account
+details, the Google link/unlink panel, and a danger zone. Delete (confirmation checkbox) calls
+`Users::delete()`, which now purges the user row, `user_channels`, **all** `jobs`/`uploads` for
+the user in one transaction and returns session path + job/upload ids so
+`App::removeUserFiles()` can remove the `.madeline` session dir, chunk-upload dirs and
+`job-<id>-*` tmp files (all path-guarded to their runtime dirs; local source files outside the
+runtime are never touched). The owner **Users** delete uses the same purge. `isAuthed()` still
+requires `active` for the panel, but `validatePrincipal()` keeps a Telegram session on
+`/profile` (ua_hash-checked) and `sessionTelegramUser()` resolves the row regardless of status,
+so pending/suspended users can unlink/delete; a deleted-elsewhere account is logged out.
+After deletion the user is signed out; re-login creates a fresh `pending` row.
 
 Useful inspection commands:
 
@@ -640,6 +689,7 @@ Web pages:
 | `GET/POST` | `/setup` | First-run/password/Telegram config, owner only; includes **Restart worker** |
 | `GET/POST` | `/telegram` | Telegram phone → code → optional 2FA sign-in |
 | `GET/POST` | `/channels` | User’s admin channels + refresh; owner is redirected to `/setup` |
+| `GET/POST` | `/profile` | Telegram user’s profile, Google link/unlink, and self-service account deletion (purges user, channels, jobs, uploads, session files); owner goes to dashboard; pending/suspended keep their session here only to delete |
 | `GET/POST` | `/users` | Owner user approval/suspend/delete |
 
 ### `/api/v1` (Bearer token, owner scope)
@@ -807,7 +857,7 @@ Keep these when rebuilding or refactoring:
 | Job sent twice after retry | multi-target partial failure then retried | Check the job `error`/`note`; remove already-delivered targets before retry |
 | `MEDIA_INVALID` on re-send | expired `file_reference` or high-level `BotApiFileId` path | Keep `inputDocument` path; re-fetch/forward the media again |
 | Video arrives as a document | codec/container not Telegram-compatible (often AV1/VP9/Opus from YouTube) | Keep `AUTO_REMUX=true` and `AUTO_TRANSCODE=true`; `yt-dlp` prefers H.264/AAC where available; the job `note`/panel explains the fallback |
-| yt-dlp site fails | outdated `yt-dlp`, missing cookies, region/age/login restriction | Update standalone `yt-dlp`; set `YTDLP_COOKIES`; keep `ALLOW_YTDLP=true` |
+| yt-dlp site fails | outdated `yt-dlp`, missing cookies, region/age/login restriction | Reinstall `yt-dlp[default,curl-cffi]` via pip; upload cookies in Setup section 6 / set `YTDLP_COOKIES`; keep `ALLOW_YTDLP=true` |
 | CasaOS worker offline after deploy | old image without the fix, missing credentials in `/data/.env` **and** container env (`API_ID`/`API_HASH`/`BOT_TOKEN`), stale bot session, or host worker owns the token | Pull a current `ghcr.io/ciabutas/tgu`, check `/setup` and both services' environment, inspect `docker logs tg-uploader-worker`, stop the host worker |
 | Setup **Restart worker** leaves it down | no supervisor (bare `php bin/daemon.php`) | Use systemd `Restart=always` or Docker restart policy; then start the worker |
 | Telegram user stays pending | new registrations require owner approval | Open `/users` as owner and click **Approve** |
@@ -903,6 +953,9 @@ Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
 - [ ] Web login works at `https://tg.example.com/tg/` (or CasaOS port 8035).
 - [ ] `/setup` saves config; **Restart worker** brings the worker back online.
 - [ ] Telegram `/telegram` login registers a pending user; owner approves at `/users`.
+- [ ] `/users` export downloads JSON; importing it into a fresh install preserves statuses/channels and an imported `active` user can sign in without re-approval (CLI: `bin/export-users.php` / `bin/import-users.php`).
+- [ ] `/profile` shows Google link/unlink (only with Google configured) and Delete account; confirming deletion removes the user, channels, jobs, uploads and session files, and signs out. My channels no longer shows the Google panel.
+- [ ] Setup section 6 uploads a real `cookies.txt` (0600 in runtime dir, `YTDLP_COOKIES` set, worker restarted) and a gated yt-dlp job then succeeds; Remove clears both.
 - [ ] `/channels` refresh marks bot-admin channels `ready`; others `needs_bot`.
 - [ ] Owner dashboard sees all jobs; a Telegram user sees only their own.
 - [ ] A non-owner cannot queue to an unknown or `needs_bot` channel.

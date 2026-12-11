@@ -29,14 +29,15 @@ $allowedLocalRoots = (string) (getenv('ALLOWED_LOCAL_ROOTS') ?: \TgApp\Config::h
 // the web Setup wizard can be skipped; when empty/unset they are ignored so
 // values saved later by the wizard are never shadowed.
 $envCredentials = [];
-foreach (['API_ID', 'API_HASH', 'BOT_TOKEN'] as $credKey) {
+foreach (['API_ID', 'API_HASH', 'BOT_TOKEN', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'] as $credKey) {
     $credValue = trim((string) (getenv($credKey) ?: ($_SERVER[$credKey] ?? '')));
+    // Telegram/Google secrets never contain whitespace.
     $credValue = preg_replace('/\s+/', '', $credValue) ?? '';
     if ($credValue !== '') {
         $envCredentials[$credKey] = $credValue;
     }
 }
-$hasAllCredentials = count($envCredentials) === 3;
+$hasAllCredentials = isset($envCredentials['API_ID'], $envCredentials['API_HASH'], $envCredentials['BOT_TOKEN']);
 foreach (['', '/sessions', '/db', '/logs', '/tmp', '/chunks', '/downloads', '/web-sessions'] as $sub) {
     $dir = $runtime . $sub;
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
@@ -90,6 +91,8 @@ $hash = password_hash($password, PASSWORD_DEFAULT);
 $inlineApiId = $envCredentials['API_ID'] ?? '';
 $inlineApiHash = $envCredentials['API_HASH'] ?? '';
 $inlineBotToken = $envCredentials['BOT_TOKEN'] ?? '';
+$inlineGoogleClientId = $envCredentials['GOOGLE_CLIENT_ID'] ?? '';
+$inlineGoogleClientSecret = $envCredentials['GOOGLE_CLIENT_SECRET'] ?? '';
 
 $template = <<<ENV
 # Telegram credentials (required). Get them at https://my.telegram.org/apps
@@ -99,6 +102,13 @@ $template = <<<ENV
 API_ID={$inlineApiId}
 API_HASH={$inlineApiHash}
 BOT_TOKEN={$inlineBotToken}
+
+# Optional Google sign-in: Telegram users can link a Google account and sign
+# in with it. Both values are required; leave both empty to disable Google
+# login entirely (no Google button is shown). Redirect URI to register in
+# Google Cloud Console: APP_URL/index.php?r=%2Fgoogle%2Fcallback
+GOOGLE_CLIENT_ID={$inlineGoogleClientId}
+GOOGLE_CLIENT_SECRET={$inlineGoogleClientSecret}
 
 # Comma-separated Telegram numeric user IDs allowed to control the bot and web panel.
 # Send /id to the bot after starting it to find yours.
@@ -148,6 +158,9 @@ KEEP_SOURCES=false
 ALLOW_YTDLP=true
 ALLOW_PRIVATE_URLS=false
 YTDLP_BIN={$ytdlpBin}
+# Optional Netscape cookies.txt for yt-dlp (age/login/bot-check gated sites).
+# Owners can also upload one in the Setup wizard (section 6); it is stored at
+# {$runtime}/yt-dlp-cookies.txt (0600) and this is pointed at it.
 YTDLP_COOKIES=
 FFMPEG_BIN={$ffmpegBin}
 FFPROBE_BIN={$ffprobeBin}

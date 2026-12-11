@@ -2,6 +2,7 @@
 
 namespace TgApp\Web;
 
+use Google\Auth\OAuth2;
 use PDO;
 use TgApp\BotApi;
 use TgApp\Config;
@@ -96,6 +97,16 @@ final class App
                 return;
             }
 
+            if ($path === '/google') {
+                $this->startGoogleFlow();
+                return;
+            }
+
+            if ($path === '/google/callback') {
+                $this->handleGoogleCallback();
+                return;
+            }
+
             if ($path === '/') {
                 if ($this->isAuthed()) {
                     if (!$this->telegramConfigured() && $this->isOwner()) {
@@ -115,6 +126,14 @@ final class App
                     exit;
                 }
                 $this->handleChannels($method);
+                return;
+            }
+
+            // handleProfile decides (owner/pending/suspended aware), so no
+            // isAuthed() gate here: pending/suspended users must still be
+            // able to reach Profile to delete their account.
+            if ($path === '/profile') {
+                $this->handleProfile($method);
                 return;
             }
 
@@ -890,6 +909,15 @@ final class App
         if ($this->isAuthed()) {
             return;
         }
+        // On /profile, keep a Telegram user's session even when the account
+        // is pending/suspended so they can still delete it (handleProfile
+        // re-validates the session and the user row).
+        if ($this->route === '/profile'
+            && ($_SESSION['is_owner'] ?? true) === false
+            && (int) ($_SESSION['user_id'] ?? 0) > 0
+            && hash_equals((string) ($_SESSION['ua_hash'] ?? ''), $this->uaHash())) {
+            return;
+        }
         unset($_SESSION['auth'], $_SESSION['auth_time'], $_SESSION['ua_hash'], $_SESSION['is_owner'], $_SESSION['user_id']);
     }
 
@@ -1058,11 +1086,130 @@ final class App
                 $this->requestWorkerRestart();
                 return;
             }
+            if ($action === 'upload_ytdlp_cookies') {
+                $this->handleYtdlpCookiesUpload();
+                return;
+            }
+            if ($action === 'remove_ytdlp_cookies') {
+                $this->handleYtdlpCookiesRemove();
+                return;
+            }
             $this->saveSetup();
             return;
         }
 
         $this->renderSetup();
+    }
+
+    /** Fixed storage location for the Web-UI-managed yt-dlp cookies file. */
+    private function ytdlpCookiesPath(): string
+    {
+        return $this->config->runtimeDir . '/yt-dlp-cookies.txt';
+    }
+
+    private function ytdlpCookiesEnvManaged(): bool
+    {
+        return trim((string) (getenv('YTDLP_COOKIES') ?: ($_ENV['YTDLP_COOKIES'] ?? $_SERVER['YTDLP_COOKIES'] ?? ''))) !== '';
+    }
+
+    /**
+     * Save an uploaded Netscape cookies.txt for yt-dlp (owner only).
+     * Stored in the runtime dir with 0600 perms and pointed to by
+     * YTDLP_COOKIES in .env; the worker must restart to pick it up.
+     */
+    private function handleYtdlpCookiesUpload(): void
+    {
+        if (!$this->isOwner()) {
+            $this->error('forbidden', 403);
+        }
+        $file = $_FILES['cookies_file'] ?? null;
+        if (!is_array($file) || (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $this->renderSetup(['Choose a cookies.txt file to upload.'], [], 422);
+        }
+        $tmp = (string) ($file['tmp_name'] ?? '');
+        $size = (int) ($file['size'] ?? 0);
+        if ($tmp === '' || !is_uploaded_file($tmp)) {
+            $this->renderSetup(['Uploaded file could not be read.'], [], 422);
+        }
+        if ($size <= 0 || $size > 1024 * 1024) {
+            $this->renderSetup(['Cookies file must be non-empty and no larger than 1 MB.'], [], 422);
+        }
+        $raw = file_get_contents($tmp);
+        if ($raw === false || trim($raw) === '' || !$this->looksLikeCookiesTxt($raw)) {
+            $this->renderSetup(['That file does not look like a Netscape cookies.txt export (expected tab-separated cookie lines, e.g. exported for youtube.com). Make sure you picked the downloaded cookies.txt file, not a browser profile copy.'], [], 422);
+        }
+
+        $path = $this->ytdlpCookiesPath();
+        $tmpPath = $path . '.tmp';
+        if (file_put_contents($tmpPath, $raw, LOCK_EX) === false) {
+            $this->renderSetup(['Could not write the cookies file. Check the runtime directory permissions.'], [], 500);
+        }
+        @chmod($tmpPath, 0600);
+        if (!@rename($tmpPath, $path)) {
+            @unlink($tmpPath);
+            $this->renderSetup(['Could not save the cookies file.'], [], 500);
+        }
+        @chmod($path, 0600);
+
+        $this->writeEnvValues(['YTDLP_COOKIES' => $path]);
+        $_ENV['YTDLP_COOKIES'] = $path;
+        $_SERVER['YTDLP_COOKIES'] = $path;
+        putenv('YTDLP_COOKIES=' . $path);
+        Config::resetInstance();
+        $this->config = Config::instance();
+
+        $notice = 'Cookies file saved (0600). Restart the worker (button below) so yt-dlp picks it up.';
+        if ($this->ytdlpCookiesEnvManaged() && $this->config->ytdlpCookies !== $path) {
+            $notice .= ' Note: the YTDLP_COOKIES environment variable currently points elsewhere and takes precedence over the saved file.';
+        }
+        $this->renderSetup([], [], 200, false, false, $notice);
+    }
+
+    /** Remove the Web-UI-managed cookies file and clear YTDLP_COOKIES (owner only). */
+    private function handleYtdlpCookiesRemove(): void
+    {
+        if (!$this->isOwner()) {
+            $this->error('forbidden', 403);
+        }
+        $current = $this->config->ytdlpCookies;
+        $managedPath = $this->ytdlpCookiesPath();
+        $envManaged = $this->ytdlpCookiesEnvManaged() && $current !== '' && $current !== $managedPath;
+
+        if ($current === $managedPath && is_file($managedPath)) {
+            @unlink($managedPath);
+        }
+        $this->writeEnvValues(['YTDLP_COOKIES' => '']);
+        $_ENV['YTDLP_COOKIES'] = '';
+        $_SERVER['YTDLP_COOKIES'] = '';
+        putenv('YTDLP_COOKIES=');
+        Config::resetInstance();
+        $this->config = Config::instance();
+
+        $notice = 'Cookies file removed; yt-dlp will run without cookies. Restart the worker (button below) to apply.';
+        if ($envManaged) {
+            $notice = 'Cleared YTDLP_COOKIES from .env, but the environment variable still points to ' . $current . ' and takes precedence. Remove that variable to disable cookies.';
+        }
+        $this->renderSetup([], [], 200, false, false, $notice);
+    }
+
+    /** Lenient Netscape cookies.txt check: at least one tab-separated cookie line. */
+    private function looksLikeCookiesTxt(string $raw): bool
+    {
+        if (str_contains($raw, "\0")) {
+            return false;
+        }
+        foreach (preg_split('/\r\n|\n|\r/', $raw) ?: [] as $line) {
+            if ($line === '') {
+                continue;
+            }
+            if (str_starts_with($line, '#') && !str_starts_with($line, '#HttpOnly_')) {
+                continue;
+            }
+            if (count(explode("\t", $line)) >= 7) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function requestWorkerRestart(): void
@@ -1161,6 +1308,11 @@ final class App
         $adminIds = trim((string) ($_POST['admin_ids'] ?? ''));
         $defaultTarget = trim((string) ($_POST['default_target'] ?? ''));
         $targetChannels = trim((string) ($_POST['target_channels'] ?? ''));
+        // Optional Google sign-in: both credentials or neither. Empty fields
+        // keep the effective values (Docker/CasaOS env or .env) so an
+        // env-managed install does not need to retype them here.
+        $googleClientId = trim((string) ($_POST['google_client_id'] ?? '')) ?: $this->config->googleClientId;
+        $googleClientSecret = trim((string) ($_POST['google_client_secret'] ?? '')) ?: $this->config->googleClientSecret;
         $webPassword = (string) ($_POST['web_password'] ?? '');
 
         $errors = [];
@@ -1182,6 +1334,9 @@ final class App
         if ($targetChannels !== '' && strlen($targetChannels) > 2000) {
             $errors[] = 'TARGET_CHANNELS is too long.';
         }
+        if (($googleClientId === '') !== ($googleClientSecret === '')) {
+            $errors[] = 'Google sign-in needs both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, or neither (leave both empty to disable).';
+        }
 
         $passwordEnvSet = trim((string) (getenv('WEB_PASSWORD') ?: ($_ENV['WEB_PASSWORD'] ?? $_SERVER['WEB_PASSWORD'] ?? ''))) !== '';
         $needsPassword = !$this->webPasswordConfigured();
@@ -1199,6 +1354,8 @@ final class App
                 'admin_ids' => $adminIds,
                 'default_target' => $defaultTarget,
                 'target_channels' => $targetChannels,
+                'google_client_id' => $googleClientId,
+                'google_client_secret' => $googleClientSecret,
             ], 422);
         }
 
@@ -1209,6 +1366,8 @@ final class App
             'ADMIN_IDS' => $adminIds,
             'DEFAULT_TARGET' => $defaultTarget,
             'TARGET_CHANNELS' => $targetChannels,
+            'GOOGLE_CLIENT_ID' => $googleClientId,
+            'GOOGLE_CLIENT_SECRET' => $googleClientSecret,
         ];
 
         if ($needsPassword && !$passwordEnvSet && $webPassword !== '') {
@@ -1241,7 +1400,7 @@ final class App
         $this->renderSetup([], [], 200, true);
     }
 
-    private function renderSetup(array $errors = [], array $values = [], int $status = 200, bool $saved = false, bool $restartRequested = false): void
+    private function renderSetup(array $errors = [], array $values = [], int $status = 200, bool $saved = false, bool $restartRequested = false, ?string $notice = null): void
     {
         http_response_code($status);
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
@@ -1271,6 +1430,50 @@ final class App
         $adminIds = Util::e($effective('ADMIN_IDS', implode(',', $this->config->adminIds)));
         $defaultTarget = Util::e($effective('DEFAULT_TARGET', $this->config->defaultTarget));
         $targetChannels = Util::e($effective('TARGET_CHANNELS', implode(',', $this->config->targetChannels)));
+        $googleClientId = Util::e($effective('GOOGLE_CLIENT_ID', $this->config->googleClientId));
+        $googleClientSecret = Util::e($effective('GOOGLE_CLIENT_SECRET', $this->config->googleClientSecret));
+        $googleState = $this->config->googleConfigured()
+            ? '<span class="pill pill-ok">Google sign-in enabled</span>'
+            : '<span class="pill pill-muted">Google sign-in off</span>';
+        $redirectUriText = Util::e($this->googleRedirectUri());
+
+        // yt-dlp cookies (section 6): status line + owner-only upload/remove
+        // forms. The file lives in the runtime dir (0600) and is referenced
+        // by YTDLP_COOKIES in .env; a non-empty env var wins over .env.
+        $cookiesPath = $this->config->ytdlpCookies;
+        if ($cookiesPath === '') {
+            $cookiesStatus = '<span class="pill pill-muted">No cookies configured</span> <span class="muted">yt-dlp runs without cookies. Some sites (notably YouTube bot checks and age-gated videos) fail or return reduced formats until cookies are provided.</span>';
+        } elseif (is_file($cookiesPath)) {
+            $cookiesSizeKb = max(1, (int) round(((int) @filesize($cookiesPath)) / 1024));
+            $cookiesUpdated = @filemtime($cookiesPath) ? date('Y-m-d H:i', (int) @filemtime($cookiesPath)) : 'unknown';
+            $cookiesStatus = '<span class="pill pill-ok">Cookies file in use</span> <span class="muted">' . Util::e($cookiesPath) . ' (' . $cookiesSizeKb . ' KB, updated ' . Util::e($cookiesUpdated) . ')</span>';
+        } else {
+            $cookiesStatus = '<span class="pill pill-bad">Cookies file missing</span> <span class="muted">YTDLP_COOKIES points to <code>' . Util::e($cookiesPath) . '</code>, but that file does not exist — yt-dlp jobs will fail. Upload a cookies.txt below or fix the path.</span>';
+        }
+        $cookiesSection = '';
+        if ($this->isOwner()) {
+            $cookiesSection = <<<HTML
+    <p>{$cookiesStatus}</p>
+    <form method="post" action="{$setupUrl}" enctype="multipart/form-data">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <input type="hidden" name="action" value="upload_ytdlp_cookies">
+      <label>cookies.txt file
+        <input type="file" name="cookies_file" accept=".txt,text/plain" required>
+      </label>
+      <button type="submit">Upload cookies.txt</button>
+    </form>
+HTML;
+            if ($cookiesPath !== '') {
+                $cookiesSection .= <<<HTML
+    <form method="post" action="{$setupUrl}" class="actions-form">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <button type="submit" name="action" value="remove_ytdlp_cookies" class="ghost">Remove cookies file</button>
+    </form>
+HTML;
+            }
+        } else {
+            $cookiesSection = '<p class="muted">Sign in as the owner to upload or remove the cookies file.</p>';
+        }
 
         $passwordEnvSet = trim((string) (getenv('WEB_PASSWORD') ?: ($_ENV['WEB_PASSWORD'] ?? $_SERVER['WEB_PASSWORD'] ?? ''))) !== '';
         $credsEnvManaged = trim((string) (getenv('API_ID') ?: ($_ENV['API_ID'] ?? $_SERVER['API_ID'] ?? ''))) !== ''
@@ -1309,6 +1512,9 @@ HTML;
         }
         if ($restartRequested) {
             $savedHtml .= '<p class="notice"><strong>Restart requested.</strong> The worker will exit after its current job/check (Docker/supervisor will restart it). If it runs as a bare process without a supervisor, start it manually.</p>';
+        }
+        if ($notice !== null && $notice !== '') {
+            $savedHtml .= '<p class="notice">' . Util::e($notice) . '</p>';
         }
 
         $telegramState = $this->telegramConfigured()
@@ -1388,11 +1594,25 @@ HTML;
     <h2>4. Web panel password</h2>
     {$passwordBlock}
 
+    <h2>5. Google sign-in (optional)</h2>
+    <p class="muted">Telegram users can link a Google account and sign in with it later. Leave both fields empty to keep Google sign-in disabled (no Google button anywhere). Create an OAuth 2.0 <strong>Web application</strong> client in Google Cloud Console and register this redirect URI: <code>{$redirectUriText}</code>. You can also provide <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code> as Docker/CasaOS environment variables instead.</p>
+    {$googleState}
+    <label>GOOGLE_CLIENT_ID (optional)
+      <input type="text" name="google_client_id" value="{$googleClientId}" placeholder="123456789012-abcdefghijklmnopqrstuvwxyz1234.apps.googleusercontent.com" autocomplete="off">
+    </label>
+    <label>GOOGLE_CLIENT_SECRET (optional)
+      <input type="password" name="google_client_secret" value="{$googleClientSecret}" placeholder="GOCSPX-..." autocomplete="new-password">
+    </label>
+
     <div class="row">
       <button type="submit">Save setup</button>
       <a class="button ghost" href="{$dashboardUrl}">Open dashboard</a>
     </div>
   </form>
+
+  <h2>6. yt-dlp cookies (optional)</h2>
+  <p class="muted">Some yt-dlp downloads fail with bot checks or age gates (especially YouTube) unless cookies are supplied. Export a Netscape <code>cookies.txt</code> for the site from your browser (e.g. a "Get cookies.txt LOCALLY" extension while signed in to youtube.com) and upload it here. The file is stored privately on this server (mode 0600) and passed to yt-dlp via <code>--cookies</code>; treat it like a password — it contains your site session. After uploading or removing, restart the worker with the button below so yt-dlp picks up the change. You can also set <code>YTDLP_COOKIES</code> to a path yourself instead.</p>
+  {$cookiesSection}
 
   <div class="setup-actions">
     {$authActions}
@@ -1557,6 +1777,181 @@ HTML;
         $_SESSION['csrf'] = Util::randomToken(24);
         header('Location: ' . $this->url('/channels'), true, 303);
         exit;
+    }
+
+    /**
+     * Absolute OAuth redirect URI registered in Google Cloud Console.
+     * Uses the ?r= route form so it works with and without pretty URLs.
+     */
+    private function googleRedirectUri(): string
+    {
+        return rtrim($this->config->appUrl, '/') . '/index.php?r=%2Fgoogle%2Fcallback';
+    }
+
+    private function googleOAuth2(string $state = ''): OAuth2
+    {
+        return new OAuth2([
+            'clientId' => $this->config->googleClientId,
+            'clientSecret' => $this->config->googleClientSecret,
+            'redirectUri' => $this->googleRedirectUri(),
+            'authorizationUri' => 'https://accounts.google.com/o/oauth2/v2/auth',
+            'tokenCredentialUri' => 'https://oauth2.googleapis.com/token',
+            'state' => $state,
+            'scope' => 'openid email profile',
+        ]);
+    }
+
+    /**
+     * Entry point for both flows:
+     *   /google            sign in with a linked Google account
+     *   /google&mode=link  link Google to the signed-in Telegram user
+     * Unavailable (503 / hidden UI) unless GOOGLE_CLIENT_ID and
+     * GOOGLE_CLIENT_SECRET are both configured.
+     */
+    private function startGoogleFlow(): void
+    {
+        if (!$this->config->googleConfigured()) {
+            $this->renderLogin('Google sign-in is not configured by the administrator.', 503);
+        }
+        $mode = (string) ($_GET['mode'] ?? 'login');
+        if ($mode !== 'link') {
+            $mode = 'login';
+        }
+        if ($mode === 'link') {
+            $user = $this->currentUser();
+            if ($user === null) {
+                $this->renderLogin('Sign in with Telegram first, then link your Google account from your Profile page.', 403);
+            }
+            if ((string) $user['status'] !== Users::STATUS_ACTIVE) {
+                $this->renderLogin('This account is not active. Ask the administrator to approve it first.', 403);
+            }
+        }
+
+        $state = bin2hex(random_bytes(32));
+        $_SESSION['google_oauth'] = ['state' => $state, 'mode' => $mode, 'ts' => time()];
+        try {
+            $url = (string) $this->googleOAuth2($state)
+                ->buildFullAuthorizationUri(['access_type' => 'online', 'prompt' => 'select_account']);
+        } catch (\Throwable $e) {
+            $this->renderLogin('Could not start Google sign-in: ' . $e->getMessage(), 503);
+        }
+        header('Location: ' . $url, true, 303);
+        exit;
+    }
+
+    private function handleGoogleCallback(): void
+    {
+        $stored = $_SESSION['google_oauth'] ?? null;
+        unset($_SESSION['google_oauth']);
+        $mode = is_array($stored) && ($stored['mode'] ?? '') === 'link' ? 'link' : 'login';
+
+        if (!$this->config->googleConfigured()) {
+            $this->googleFail($mode, 'Google sign-in is not configured by the administrator.', 503);
+        }
+        $error = trim((string) ($_GET['error'] ?? ''));
+        if ($error !== '') {
+            $this->googleFail($mode, 'Google sign-in was cancelled or failed (' . $error . ').', 403);
+        }
+        $code = trim((string) ($_GET['code'] ?? ''));
+        $state = trim((string) ($_GET['state'] ?? ''));
+        if (!is_array($stored) || $code === '' || $state === '' || !hash_equals((string) ($stored['state'] ?? ''), $state)) {
+            $this->googleFail($mode, 'Invalid or expired Google sign-in attempt. Please try again.', 403);
+        }
+
+        try {
+            $oauth2 = $this->googleOAuth2();
+            $oauth2->setGrantType('authorization_code');
+            $oauth2->setCode($code);
+            $tokens = $oauth2->fetchAuthToken();
+            $accessToken = (string) ($oauth2->getAccessToken() ?? ($tokens['access_token'] ?? ''));
+        } catch (\Throwable) {
+            $accessToken = '';
+        }
+        if ($accessToken === '') {
+            $this->googleFail($mode, 'Could not complete Google sign-in. Please try again.', 502);
+        }
+
+        $info = $this->googleUserInfo($accessToken);
+        $sub = trim((string) ($info['sub'] ?? ''));
+        $email = trim((string) ($info['email'] ?? ''));
+        if ($sub === '') {
+            $this->googleFail($mode, 'Google did not return an account identity. Please try again.', 502);
+        }
+
+        if ($mode === 'link') {
+            $user = $this->currentUser();
+            if ($user === null) {
+                $this->renderLogin('Sign in with Telegram first, then link your Google account from your Profile page.', 403);
+            }
+            try {
+                $this->users->linkGoogle((int) $user['id'], $sub, $email);
+            } catch (\Throwable $e) {
+                $this->renderProfile($user, $e->getMessage());
+            }
+            $fresh = $this->users->get((int) $user['id']) ?? $user;
+            $this->renderProfile($fresh, null, 'Google account linked' . ($email !== '' ? ": {$email}" : '') . '. You can now sign in with Google.');
+        }
+
+        $user = $this->users->findByGoogleSub($sub);
+        if ($user === null) {
+            $this->renderLogin('This Google account is not linked to any user. Sign in with Telegram and link it first from your Profile page.', 403);
+        }
+        if ((string) $user['status'] !== Users::STATUS_ACTIVE) {
+            $this->renderLogin('This account is not active. Ask the administrator to approve or unsuspend it.', 403);
+        }
+        // Keep the displayed email fresh; identity (sub) is unchanged.
+        if ($email !== '' && $email !== (string) ($user['google_email'] ?? '')) {
+            try {
+                $this->users->linkGoogle((int) $user['id'], $sub, $email);
+            } catch (\Throwable) {
+                // Non-fatal: the link itself is already valid.
+            }
+        }
+        $this->users->touchLogin((int) $user['id']);
+        session_regenerate_id(true);
+        $_SESSION['auth'] = true;
+        $_SESSION['is_owner'] = false;
+        $_SESSION['user_id'] = (int) $user['id'];
+        $_SESSION['auth_time'] = time();
+        $_SESSION['ua_hash'] = $this->uaHash();
+        $_SESSION['csrf'] = Util::randomToken(24);
+        header('Location: ' . $this->url('/'), true, 303);
+        exit;
+    }
+
+    private function googleFail(string $mode, string $message, int $status = 403): never
+    {
+        if ($mode === 'link') {
+            $user = $this->currentUser();
+            if ($user !== null) {
+                $this->renderProfile($user, $message);
+            }
+        }
+        $this->renderLogin($message, $status);
+    }
+
+    /** @return array<string,mixed> Google userinfo payload (empty on failure). */
+    private function googleUserInfo(string $accessToken): array
+    {
+        $handle = curl_init('https://openidconnect.googleapis.com/v1/userinfo');
+        if ($handle === false) {
+            return [];
+        }
+        curl_setopt_array($handle, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => 15,
+            CURLOPT_USERAGENT => 'tg-uploader/1.0',
+            CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $accessToken],
+        ]);
+        $body = curl_exec($handle);
+        $httpCode = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+        curl_close($handle);
+        if ($httpCode !== 200 || !is_string($body) || $body === '') {
+            return [];
+        }
+        $decoded = json_decode($body, true);
+        return is_array($decoded) ? $decoded : [];
     }
 
     private function renderTelegramLogin(array $state, ?string $error = null): void
@@ -1727,6 +2122,8 @@ HTML;
         }
         $errorHtml = $error ? '<p class="error">' . Util::e($error) . '</p>' : '';
         $noticeHtml = $notice ? '<p class="notice">' . Util::e($notice) . '</p>' : '';
+        $profileUrl = htmlspecialchars($this->url('/profile'), ENT_QUOTES);
+        $profileHint = '<p class="muted">Google linking and account settings live on your <a href="' . $profileUrl . '">Profile</a> page.</p>';
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -1755,12 +2152,247 @@ HTML;
       <button type="submit">Refresh channels</button>
     </div>
   </form>
+  {$profileHint}
   <div class="table-wrap mt-16">
     <table>
       <thead><tr><th>Channel</th><th>ID</th><th>Status</th></tr></thead>
       <tbody>{$rows}</tbody>
     </table>
   </div>
+  <div class="setup-actions">
+    <form method="post" action="{$logoutUrl}">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <button type="submit" class="ghost">Log out</button>
+    </form>
+  </div>
+</main>
+</body>
+</html>
+HTML;
+        exit;
+    }
+
+    /**
+     * Telegram account behind the current session, regardless of status.
+     * Used by /profile so pending/suspended users can still unlink Google
+     * or delete their account (isAuthed() requires an active account).
+     *
+     * @return array<string,mixed>|null
+     */
+    private function sessionTelegramUser(): ?array
+    {
+        if (($_SESSION['auth'] ?? false) !== true || ($_SESSION['is_owner'] ?? true) !== false) {
+            return null;
+        }
+        if ((int) ($_SESSION['auth_time'] ?? 0) < time() - 7 * 86400) {
+            return null;
+        }
+        if (!hash_equals((string) ($_SESSION['ua_hash'] ?? ''), $this->uaHash())) {
+            return null;
+        }
+        $id = (int) ($_SESSION['user_id'] ?? 0);
+        return $id > 0 ? $this->users->get($id) : null;
+    }
+
+    private function handleProfile(string $method): void
+    {
+        if ($this->isOwner()) {
+            // The owner password account has no user row/profile.
+            header('Location: ' . $this->url('/'), true, 303);
+            exit;
+        }
+        $user = $this->sessionTelegramUser() ?? $this->currentUser();
+        if ($user === null) {
+            if (($_SESSION['auth'] ?? false) === true) {
+                // Session exists but the account is gone (e.g. deleted by
+                // the owner); clear it instead of looping on the login page.
+                $this->logout();
+            }
+            header('Location: ' . $this->url('/login'), true, 303);
+            exit;
+        }
+        $error = null;
+        $notice = null;
+        if ($method === 'POST') {
+            $this->requireCsrf();
+            $action = (string) ($_POST['action'] ?? '');
+            if ($action === 'google_unlink') {
+                $this->users->unlinkGoogle((int) $user['id']);
+                $notice = 'Google account unlinked. You can link a Google account again any time below.';
+                $user = $this->users->get((int) $user['id']) ?? $user;
+            } elseif ($action === 'delete_account') {
+                if ((string) ($_POST['confirm_delete'] ?? '') !== '1') {
+                    $error = 'Tick the confirmation box to delete your account.';
+                } else {
+                    $purged = $this->users->delete((int) $user['id']);
+                    $this->removeUserFiles($purged);
+                    // Account is gone; end the session like a logout.
+                    $this->logout();
+                }
+            }
+        }
+        $this->renderProfile($user, $error, $notice);
+    }
+
+    /**
+     * Delete on-disk leftovers of a purged user: the per-user Telegram
+     * session, chunk-upload directories and job temp files. Every path is
+     * verified to stay inside its runtime directory first. Local source
+     * files outside the runtime dirs are never touched.
+     *
+     * @param array{session_path:?string,job_ids:list<int>,upload_ids:list<string>} $purged
+     */
+    private function removeUserFiles(array $purged): void
+    {
+        $sessionPath = $purged['session_path'] ?? null;
+        if (is_string($sessionPath) && $sessionPath !== '') {
+            $this->removePathWithin($sessionPath, $this->config->userSessionDir);
+        }
+        foreach ($purged['upload_ids'] ?? [] as $uploadId) {
+            $name = basename((string) $uploadId);
+            if ($name !== '') {
+                $this->removePathWithin($this->config->chunkDir . '/' . $name, $this->config->chunkDir);
+            }
+        }
+        foreach ($purged['job_ids'] ?? [] as $jobId) {
+            $jobId = (int) $jobId;
+            if ($jobId > 0) {
+                foreach (glob($this->config->tmpDir . '/job-' . $jobId . '-*') ?: [] as $file) {
+                    $this->removePathWithin((string) $file, $this->config->tmpDir);
+                }
+            }
+        }
+    }
+
+    /** Recursively delete $path (file or directory) only when it is inside $baseDir. */
+    private function removePathWithin(string $path, string $baseDir): void
+    {
+        $base = realpath($baseDir);
+        $target = realpath($path);
+        if ($base === false || $target === false) {
+            return;
+        }
+        if ($target !== $base && !str_starts_with($target, $base . '/')) {
+            return;
+        }
+        if (is_dir($target)) {
+            $items = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($target, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::CHILD_FIRST
+            );
+            foreach ($items as $item) {
+                $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+            }
+            @rmdir($target);
+        } else {
+            @unlink($target);
+        }
+    }
+
+    /** @param array<string,mixed> $user */
+    private function renderProfile(array $user, ?string $error = null, ?string $notice = null): void
+    {
+        $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
+        $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
+        $url = htmlspecialchars($this->url('/profile'), ENT_QUOTES);
+        $dash = htmlspecialchars($this->url('/'), ENT_QUOTES);
+        $channelsUrl = htmlspecialchars($this->url('/channels'), ENT_QUOTES);
+        $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
+
+        $name = Util::e(trim((string) ($user['first_name'] ?? '') . ' ' . (string) ($user['last_name'] ?? '')) ?: 'Telegram user');
+        $username = Util::e((string) ($user['username'] ?? '') ?: '—');
+        $phone = Util::e((string) ($user['phone'] ?? '') ?: '—');
+        $telegramId = Util::e((string) ($user['telegram_id'] ?? ''));
+        $status = (string) ($user['status'] ?? '');
+        $statusPill = $status === Users::STATUS_ACTIVE
+            ? '<span class="pill pill-ok">active</span>'
+            : ($status === Users::STATUS_SUSPENDED
+                ? '<span class="pill pill-bad">suspended</span>'
+                : '<span class="pill pill-muted">pending approval</span>');
+        $memberSince = !empty($user['created_at']) ? Util::e(date('Y-m-d', (int) $user['created_at'])) : '—';
+        $lastLogin = !empty($user['last_login_at']) ? Util::e(date('Y-m-d H:i', (int) $user['last_login_at'])) : 'never';
+
+        // Optional Google linking: rendered only when the administrator has
+        // configured GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET.
+        $googleHtml = '';
+        if ($this->config->googleConfigured()) {
+            $googleLinkUrl = htmlspecialchars($this->url('/google') . '&mode=link', ENT_QUOTES);
+            $redirectUri = Util::e($this->googleRedirectUri());
+            if ((string) ($user['google_sub'] ?? '') !== '') {
+                $linkedEmail = Util::e((string) ($user['google_email'] ?? '') ?: 'Google account');
+                $googleHtml = <<<HTML
+  <section class="panel">
+    <h2>Google account</h2>
+    <p class="muted">Linked to <strong>{$linkedEmail}</strong>. You can sign in with this Google account instead of Telegram phone login. Your user status and channels are unchanged.</p>
+    <form method="post" action="{$url}" class="actions-form">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <button type="submit" name="action" value="google_unlink" class="ghost">Unlink Google</button>
+    </form>
+  </section>
+HTML;
+            } else {
+                $googleHtml = <<<HTML
+  <section class="panel">
+    <h2>Google account</h2>
+    <p class="muted">Not linked. Linking a Google account lets you sign in with Google next time; your status and channels stay the same. (Administrator setup: register this redirect URI in Google Cloud Console: <code>{$redirectUri}</code>)</p>
+    <p><a class="button" href="{$googleLinkUrl}">Link Google account</a></p>
+  </section>
+HTML;
+            }
+        }
+
+        $errorHtml = $error ? '<p class="error">' . Util::e($error) . '</p>' : '';
+        $noticeHtml = $notice ? '<p class="notice">' . Util::e($notice) . '</p>' : '';
+        header('Content-Type: text/html; charset=utf-8');
+        echo <<<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TG Uploader · Profile</title>
+<link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="login-page">
+<main class="login-card setup-card setup-wide">
+  <div class="setup-head">
+    <div>
+      <h1>Profile</h1>
+      <p class="muted">Your Telegram account on this panel.</p>
+    </div>
+    <a class="button ghost" href="{$dash}">Dashboard</a>
+  </div>
+  {$noticeHtml}{$errorHtml}
+  <section class="panel">
+    <h2>{$name}</h2>
+    <div class="table-wrap">
+      <table>
+        <tbody>
+          <tr><td class="muted">Username</td><td>{$username}</td></tr>
+          <tr><td class="muted">Phone</td><td>{$phone}</td></tr>
+          <tr><td class="muted">Telegram ID</td><td><code>{$telegramId}</code></td></tr>
+          <tr><td class="muted">Status</td><td>{$statusPill}</td></tr>
+          <tr><td class="muted">Member since</td><td>{$memberSince}</td></tr>
+          <tr><td class="muted">Last login</td><td>{$lastLogin}</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">Manage the channels you can upload to on the <a href="{$channelsUrl}">My channels</a> page.</p>
+  </section>
+  {$googleHtml}
+  <section class="panel danger-zone">
+    <h2>Delete account</h2>
+    <p class="muted">Permanently deletes your account and all data tied to it: your profile and phone number, linked Google account, channel list, job history (including queued and running jobs) and unfinished uploads, plus your saved Telegram session on this server. Files you uploaded from your own computer or folders are not touched — those live outside the panel. This cannot be undone: signing in again afterwards starts over as a new pending user who needs approval.</p>
+    <form method="post" action="{$url}">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <label class="checkbox-row">
+        <input type="checkbox" name="confirm_delete" value="1">
+        <span>I understand my account and all its data will be permanently deleted.</span>
+      </label>
+      <button type="submit" name="action" value="delete_account" class="danger">Delete my account permanently</button>
+    </form>
+  </section>
   <div class="setup-actions">
     <form method="post" action="{$logoutUrl}">
       <input type="hidden" name="_csrf" value="{$csrf}">
@@ -1781,6 +2413,13 @@ HTML;
         if ($method === 'POST') {
             $this->requireCsrf();
             $action = (string) ($_POST['action'] ?? '');
+            if ($action === 'export') {
+                $this->downloadUsersExport();
+            }
+            if ($action === 'import') {
+                [$notice, $error] = $this->importUsersUpload();
+                $this->renderUsers($error, $notice);
+            }
             $id = (int) ($_POST['user_id'] ?? 0);
             $user = $id > 0 ? $this->users->get($id) : null;
             if ($user === null) {
@@ -1794,8 +2433,9 @@ HTML;
                         $this->users->setStatus($id, Users::STATUS_SUSPENDED);
                         $notice = 'User suspended.';
                     } elseif ($action === 'delete') {
-                        $this->users->delete($id);
-                        $notice = 'User deleted.';
+                        $purged = $this->users->delete($id);
+                        $this->removeUserFiles($purged);
+                        $notice = 'User deleted (account, channels, jobs, uploads and saved session removed).';
                     }
                 } catch (\Throwable $e) {
                     $error = $e->getMessage();
@@ -1803,6 +2443,58 @@ HTML;
             }
         }
         $this->renderUsers($error, $notice);
+    }
+
+    private function downloadUsersExport(): never
+    {
+        $json = json_encode($this->users->exportAll(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false) {
+            $this->renderUsers('Could not encode the users export as JSON.');
+        }
+        http_response_code(200);
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="tg-users-' . date('Ymd-His') . '.json"');
+        header('Content-Length: ' . strlen($json));
+        header('Cache-Control: no-store');
+        echo $json;
+        exit;
+    }
+
+    /** @return array{0:?string,1:?string} [notice, error] */
+    private function importUsersUpload(): array
+    {
+        $file = $_FILES['import_file'] ?? null;
+        if (!is_array($file) || (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            return [null, 'Choose a users export .json file to import.'];
+        }
+        $tmp = (string) ($file['tmp_name'] ?? '');
+        $size = (int) ($file['size'] ?? 0);
+        if ($tmp === '' || !is_uploaded_file($tmp)) {
+            return [null, 'Uploaded file could not be read.'];
+        }
+        if ($size <= 0 || $size > 5 * 1024 * 1024) {
+            return [null, 'Import file must be non-empty and no larger than 5 MB.'];
+        }
+        $raw = file_get_contents($tmp);
+        if ($raw === false || trim($raw) === '') {
+            return [null, 'Import file is empty.'];
+        }
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return [null, 'Import file is not valid JSON: ' . json_last_error_msg()];
+        }
+        $mode = strtolower(trim((string) ($_POST['import_mode'] ?? 'upsert'))) === 'skip' ? 'skip' : 'upsert';
+        try {
+            $result = $this->users->importAll($data, $mode);
+        } catch (\Throwable $e) {
+            return [null, 'Import failed: ' . $e->getMessage()];
+        }
+        $notice = "Import complete: {$result['created']} created, {$result['updated']} updated, "
+            . "{$result['skipped']} skipped ({$result['channels']} channel(s) imported). "
+            . 'Imported accounts keep their exported status — users sign in with Telegram '
+            . '(phone/code) on this server without needing approval again. Telegram sessions '
+            . 'are not transferred.';
+        return [$notice, null];
     }
 
     private function renderUsers(?string $error = null, ?string $notice = null): void
@@ -1860,6 +2552,31 @@ HTML;
     <a class="button ghost" href="{$dash}">Dashboard</a>
   </div>
   {$noticeHtml}{$errorHtml}
+  <section class="panel">
+    <h2>Export / import users</h2>
+    <p class="muted">The export (.json) contains every account with its status (approved/pending/suspended)
+    and channel list — no Telegram sessions. After moving to a new server, import it there first:
+    users then sign in with Telegram (phone/code) and are already approved, no re-approval needed.
+    Keep the file private; it contains phone numbers.</p>
+    <form method="post" action="{$url}" class="actions-form">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <button type="submit" name="action" value="export">Export users (.json)</button>
+    </form>
+    <form method="post" action="{$url}" enctype="multipart/form-data">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <input type="hidden" name="action" value="import">
+      <label>Users export file (.json)
+        <input type="file" name="import_file" accept=".json,application/json" required>
+      </label>
+      <label>Existing accounts
+        <select name="import_mode">
+          <option value="upsert">Update from file</option>
+          <option value="skip">Keep existing (skip)</option>
+        </select>
+      </label>
+      <button type="submit">Import users</button>
+    </form>
+  </section>
   <div class="table-wrap">
     <table class="users-table">
       <thead><tr><th>User</th><th>Status</th><th>Actions</th></tr></thead>
@@ -1891,6 +2608,12 @@ HTML;
         $tgLink = ($this->config->allowTelegramSignup && $this->telegramConfigured())
             ? '<p class="muted mt-14">Or <a href="' . $tgLoginUrl . '">sign in with Telegram</a> to upload to your own channels (requires admin approval).</p>'
             : '';
+        // Google sign-in is optional: the button only appears when both
+        // GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured.
+        $googleLoginUrl = htmlspecialchars($this->url('/google'), ENT_QUOTES);
+        $googleLink = $this->config->googleConfigured()
+            ? '<p class="muted mt-14"><a class="button ghost" href="' . $googleLoginUrl . '">Sign in with Google</a></p>'
+            : '';
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -1916,6 +2639,7 @@ HTML;
     <button type="submit">Sign in</button>
   </form>
   {$tgLink}
+  {$googleLink}
 </main>
 </body>
 </html>
@@ -1931,6 +2655,7 @@ HTML;
         $setupUrl = htmlspecialchars($this->url('/setup'), ENT_QUOTES);
         $usersUrl = htmlspecialchars($this->url('/users'), ENT_QUOTES);
         $channelsUrl = htmlspecialchars($this->url('/channels'), ENT_QUOTES);
+        $profileUrl = htmlspecialchars($this->url('/profile'), ENT_QUOTES);
         $isOwner = $this->isOwner();
         $defaultTarget = htmlspecialchars($isOwner ? $this->config->defaultTarget : '', ENT_QUOTES);
         $maxBytes = $this->config->maxFileBytes;
@@ -1939,7 +2664,7 @@ HTML;
         $who = $isOwner ? 'Owner' : Util::e(trim((string) ($user['first_name'] ?? '') . ' ' . (string) ($user['last_name'] ?? '')) ?: 'Telegram user');
         $nav = $isOwner
             ? '<a class="button ghost" href="' . $setupUrl . '">Setup</a><a class="button ghost" href="' . $usersUrl . '">Users</a>'
-            : '<a class="button ghost" href="' . $channelsUrl . '">My channels</a>';
+            : '<a class="button ghost" href="' . $channelsUrl . '">My channels</a><a class="button ghost" href="' . $profileUrl . '">Profile</a>';
         $targetHint = $isOwner
             ? 'This list shows the channels where the bot is an admin. Select one or more. Leave all unselected to use the configured default target.'
             : 'This list shows your approved channels where the bot is an admin. Select one or more.';

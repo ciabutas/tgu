@@ -128,6 +128,11 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 button.ghost, .button.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); font-weight: 500; }
 button.ghost:hover, .button.ghost:hover { background: var(--bg3); color: var(--text); }
 button.tiny { font-size: 0.75rem; padding: 0.25rem 0.45rem; }
+button.danger, .button.danger { background: var(--red); }
+button.danger:hover, .button.danger:hover { background: #da3633; }
+.danger-zone { border-color: rgba(248, 81, 73, 0.45); }
+.checkbox-row { align-items: flex-start; cursor: pointer; display: flex; flex-direction: row; gap: 0.6rem; }
+.checkbox-row input { margin-top: 0.2rem; width: auto; }
 
 .dropzone {
   align-items: center;

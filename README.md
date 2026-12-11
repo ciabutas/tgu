@@ -43,8 +43,15 @@ yt-dlp, and all required extensions.
 
 For a non-Docker install you also need PHP **8.3+** with `pdo_sqlite`, `sqlite3`,
 `fileinfo`, `mbstring`, and `curl`; `gmp` is recommended. Composer, `ffmpeg`/`ffprobe`,
-`yt-dlp`, and a web server with PHP-FPM are also required. The current host deployment is
-nginx + PHP 8.3 on <https://tg.example.com/tg/>.
+`yt-dlp`, and a web server with PHP-FPM are also required. Install yt-dlp from PyPI with
+the extras that enable TLS impersonation (helps with YouTube bot checks):
+
+```bash
+pip install "yt-dlp[default,curl-cffi]"
+```
+
+The current host deployment is nginx + PHP 8.3 on <https://tg.example.com/tg/>. In Docker,
+yt-dlp is installed the same way in a venv (`/opt/yt-dlp`, pinned by `YTDLP_VERSION`).
 
 `API_ID`/`API_HASH` identify the application (not a phone account). The daemon still
 authenticates only as the bot, so no phone number or user login is needed.
@@ -159,10 +166,11 @@ GitHub Actions workflow. No local build is required.
    [`deploy/casaos-compose.yml`](deploy/casaos-compose.yml).
 2. (Recommended) Set `WEB_PASSWORD` in the **web** service environment variables.
    The worker does not use it. Optionally also fill `API_ID`, `API_HASH` and
-   `BOT_TOKEN` in **both** services (empty by default) — when all three are
-   set in both, they are synced into the shared `data/.env` at startup and
-   the initial Setup wizard can be skipped. Their settings are otherwise
-   only `PUID` and `PGID`, which must match.
+   `BOT_TOKEN` in the **web** service only (empty by default) — when all
+   three are set, the web entrypoint syncs them into the shared
+   `data/.env` at startup and the initial Setup wizard can be skipped; the
+   worker reads its credentials from that `.env` file, so it needs no copies.
+   The worker's only settings are `PUID` and `PGID`, which must match.
 3. Start/install the app.
 
 Keep `PUID` and `PGID` the same in both services. They must match, because both
@@ -204,9 +212,50 @@ the bot as an admin to any channel they want to use. Only bot-admin channels app
 web picker, and jobs/uploads are scoped to that user. The owner keeps the password login and
 sees all jobs.
 
+#### Google sign-in (optional)
+
+When `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both set (Setup wizard step 5,
+`.env`, or Docker/CasaOS environment variables — empty by default), a signed-in Telegram
+user can link a Google account from their **Profile** page; afterwards the login page offers
+**Sign in with Google** and that account opens the very same user (same approval status and
+channels). Linking never changes the user's status, and only an already-`active` user can
+link. Google login resolves the account by Google's stable `sub` claim, so it works across
+server migrations via the users export/import above. With either credential missing, no
+Google screens or buttons appear at all and `/google` answers 503.
+
+#### Profile page and deleting your account
+
+Telegram users get a **Profile** page (`/profile`, linked from the dashboard nav) with their
+account details, the Google link/unlink controls, and a **Delete account** section. Deleting
+requires ticking the confirmation box and permanently removes the account and everything tied
+to it: profile/phone, Google link, channel list, all jobs (including queued/running ones),
+unfinished chunk uploads, and the saved Telegram session on the server. Files on the user's
+own disk are never touched. Afterwards they are signed out; signing in again creates a brand
+new `pending` account that needs owner approval. Pending and suspended users can also open
+Profile to delete their account (they cannot use the rest of the panel until approved). The
+owner's **Users** delete action removes the same data for a user.
+
 You do not need to edit `.env` by hand. The template uses the same `/DATA/AppData/tg-uploader/data`
 volume for both containers. Do not run the host daemon or another worker with the same bot
 token/session at the same time.
+
+### Exporting/importing users (moving to a new server)
+
+The owner **Users** page (`/users`) has **Export users (.json)** and **Import users** actions;
+the same operations exist as CLI scripts (`php bin/export-users.php [--output=file]` and
+`php bin/import-users.php <file.json|-> [--mode=upsert|skip]`).
+
+The export JSON contains every Telegram account (profile, phone, **status**, timestamps)
+plus each user's channel list (`ready`/`needs_bot`). It deliberately does **not** contain
+Telegram sessions or job history — identities are matched by `telegram_id` on import.
+
+Migration flow: export on the old server → set up the new server → import there → users
+sign in with Telegram (phone/code) as usual. Because their imported status is preserved
+(`active` stays approved, `pending`/`suspended` stay as they were), previously approved
+users can log in and use their channels immediately, with no re-registration or re-approval.
+Import modes: `upsert` (default) creates missing accounts and updates existing ones from
+the file; `skip` leaves existing accounts untouched. Keep the export file private — it
+contains phone numbers.
 
 ### Docker watched folders
 
@@ -318,6 +367,7 @@ Important values:
 | --- | --- |
 | `API_ID`, `API_HASH` | MTProto application credentials from my.telegram.org; may be supplied as Docker/Compose/CasaOS environment variables (empty by default) — non-empty values take precedence over `data/.env`, are synced into it at startup, and skip the initial Setup wizard when all three credentials are present |
 | `BOT_TOKEN` | Bot token from BotFather; same environment-variable handling as `API_ID`/`API_HASH` |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional Google sign-in via `google/auth` OAuth2. Both must be set (Docker/Compose/CasaOS env or `.env`/Setup wizard) or neither; empty disables Google entirely — no Google button or linking UI is shown. Register the redirect URI `APP_URL/index.php?r=%2Fgoogle%2Fcallback` in Google Cloud Console |
 | `ADMIN_IDS` | Comma-separated Telegram numeric user IDs allowed to use the bot |
 | `DEFAULT_TARGET` | Fallback target(s), e.g. `@channel` or `-1001234567890`; comma-separate several |
 | `TARGET_CHANNELS` | Channels shown in the web picker; IDs or `@usernames`, comma-separated |
@@ -586,7 +636,12 @@ bot is a member/admin. `/channels` in the bot triggers the same refresh.
 
 **yt-dlp site fails.**
 Check that `yt-dlp` is installed and current, and keep `ALLOW_YTDLP=true`. For age/region/login
-restricted sites, export cookies and set `YTDLP_COOKIES` to the cookie file path. Update
+restricted sites (including YouTube "sign in to confirm you're not a bot" errors), provide a
+Netscape `cookies.txt`: owners can upload one in the Setup wizard's **yt-dlp cookies** section
+(it is stored privately in the runtime dir, referenced by `YTDLP_COOKIES`, and can be removed
+there again), or set `YTDLP_COOKIES` to a cookie file path manually. Export the file from a
+browser signed in to the site (e.g. with a "Get cookies.txt LOCALLY" extension) and treat it
+like a password — it contains your session. Restart the worker after changing it; update
 `yt-dlp` when a site changes its extractor.
 
 **Upload limit.**

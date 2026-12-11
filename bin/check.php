@@ -102,6 +102,13 @@ if ($config->defaultTarget !== '') {
 } else {
     $warning('DEFAULT_TARGET is empty (set it, or use /target in the bot)');
 }
+if ($config->googleConfigured()) {
+    $ok('GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET are set (Google sign-in enabled)');
+} elseif ($config->googleClientId !== '' || $config->googleClientSecret !== '') {
+    $warning('Only one of GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET is set; Google sign-in stays disabled until both are set');
+} else {
+    $ok('Google sign-in is not configured (optional)');
+}
 if ($config->webPassword !== '') {
     $ok('WEB_PASSWORD is set (overrides WEB_PASSWORD_HASH)');
 } elseif ($config->webPasswordHash !== '') {
@@ -113,6 +120,16 @@ if (strlen($config->apiToken) >= 32) {
     $ok('API_TOKEN is set');
 } else {
     $error('API_TOKEN is empty or too short');
+}
+
+if ($config->ytdlpCookies !== '') {
+    if (is_file($config->ytdlpCookies) && is_readable($config->ytdlpCookies)) {
+        $ok('YTDLP_COOKIES: ' . $config->ytdlpCookies . ' (readable)');
+    } else {
+        $warning('YTDLP_COOKIES is set to ' . $config->ytdlpCookies . ' but the file is missing/unreadable; yt-dlp jobs will fail');
+    }
+} else {
+    $ok('YTDLP_COOKIES is not set (yt-dlp runs without cookies; upload one in Setup section 6 if a site needs them)');
 }
 
 foreach ([

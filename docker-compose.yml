@@ -19,6 +19,12 @@ x-tgapp: &tgapp
     API_ID: ${API_ID:-}
     API_HASH: ${API_HASH:-}
     BOT_TOKEN: ${BOT_TOKEN:-}
+    # Optional Google sign-in (google/auth OAuth2). Both must be set or
+    # neither; empty by default disables Google login/linking entirely.
+    # Register APP_URL/index.php?r=%2Fgoogle%2Fcallback as the redirect URI
+    # in Google Cloud Console. Synced into data/.env at startup.
+    GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
     # Leave empty to use the owner of ./data. Set these only to override it.
     PUID: ${PUID:-}
     PGID: ${PGID:-}

@@ -35,7 +35,7 @@ final class Database
     private function migrate(): void
     {
         $version = (int) $this->pdo->query('PRAGMA user_version')->fetchColumn();
-        if ($version >= 4) {
+        if ($version >= 5) {
             return;
         }
 
@@ -191,6 +191,24 @@ SQL);
             $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at)');
         }
 
-        $this->pdo->exec('PRAGMA user_version = 4');
+        if ($version < 5) {
+            // Optional Google sign-in identity (linking is per Telegram
+            // user). google_sub is Google's stable subject identifier for
+            // the account; the unique partial index keeps one Google
+            // account linked to at most one user.
+            $columns = [];
+            foreach ($this->pdo->query('PRAGMA table_info(users)')->fetchAll() as $column) {
+                $columns[] = (string) ($column['name'] ?? '');
+            }
+            if (!in_array('google_sub', $columns, true)) {
+                $this->pdo->exec('ALTER TABLE users ADD COLUMN google_sub TEXT');
+            }
+            if (!in_array('google_email', $columns, true)) {
+                $this->pdo->exec('ALTER TABLE users ADD COLUMN google_email TEXT');
+            }
+            $this->pdo->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL');
+        }
+
+        $this->pdo->exec('PRAGMA user_version = 5');
     }
 }

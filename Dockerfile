@@ -52,6 +52,7 @@ RUN apt-get update \
         libgmp-dev \
         nginx \
         python3 \
+        python3-venv \
         sqlite3 \
         supervisor \
     && docker-php-ext-install gmp pcntl \
@@ -63,14 +64,21 @@ RUN apt-get update \
     && php -m | grep -qx curl \
     && php -m | grep -qx gmp
 
-RUN if [ "$YTDLP_VERSION" = "latest" ]; then \
-        url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"; \
+# yt-dlp via pip (in a venv) with the default extras plus curl-cffi, which
+# enables TLS impersonation targets that help with YouTube bot checks.
+# YTDLP_VERSION pins the release (or "latest" for the newest on PyPI).
+RUN python3 -m venv /opt/yt-dlp \
+    && if [ "$YTDLP_VERSION" = "latest" ]; then \
+        spec='yt-dlp[default,curl-cffi]'; \
     else \
-        url="https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp"; \
+        spec="yt-dlp[default,curl-cffi]==${YTDLP_VERSION}"; \
     fi \
-    && curl -fsSL "$url" -o /usr/local/bin/yt-dlp \
-    && chmod 0755 /usr/local/bin/yt-dlp \
-    && /usr/local/bin/yt-dlp --version
+    && /opt/yt-dlp/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/yt-dlp/bin/pip install --no-cache-dir "$spec" \
+    && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp \
+    && /usr/local/bin/yt-dlp --version \
+    && /opt/yt-dlp/bin/python -c "import curl_cffi; print('curl_cffi', curl_cffi.__version__)" \
+    && /usr/local/bin/yt-dlp --list-impersonate-targets >/dev/null
 
 RUN rm -f /etc/nginx/sites-enabled/default \
     && sed -ri 's/^listen = .*/listen = 127.0.0.1:9000/' /usr/local/etc/php-fpm.d/www.conf \
