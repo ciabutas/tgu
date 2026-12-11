@@ -61,6 +61,15 @@ mkdir -p data
 # data/.env later; the Docker variable takes precedence over WEB_PASSWORD_HASH.
 export WEB_PASSWORD='choose-a-strong-password'
 
+# Optional: provide the Telegram credentials right away (empty/unset by
+# default in docker-compose.yml). When all three are set, they are synced
+# into data/.env at container startup and the initial Setup wizard can be
+# skipped; ADMIN_IDS can still be added later in Setup. Non-empty
+# environment values take precedence over data/.env.
+export API_ID='12345678'
+export API_HASH='0123456789abcdef0123456789abcdef'
+export BOT_TOKEN='123456789:ABCdef...'
+
 # Build and start the web and worker containers.
 docker compose up -d --build
 # or: make up
@@ -80,7 +89,9 @@ Edit the runtime settings:
 nano data/.env
 ```
 
-Required values are `API_ID`, `API_HASH`, `BOT_TOKEN`, and `ADMIN_IDS`. Set
+Required values are `API_ID`, `API_HASH`, `BOT_TOKEN`, and `ADMIN_IDS` (the
+first three may come from the environment variables above instead of this
+file). Set
 `DEFAULT_TARGET` if you do not want to choose a target per job. Set `TARGET_CHANNELS` to the
 channels that should appear in the web picker (private channels use their numeric `-100...`
 IDs; titles are resolved automatically). Set `APP_URL` to the public URL when running behind
@@ -98,7 +109,10 @@ docker compose exec -u www-data web php bin/check.php
 Open <http://SERVER-IP:8080/tg/> (or the CasaOS port) and complete the **Setup** page in the
 web UI. It asks for `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`, and optional targets, then
 saves them to `.env` for you. The worker waits until the credentials are present, then starts
-the MadelineProto daemon automatically (no manual restart needed).
+the MadelineProto daemon automatically (no manual restart needed). If `API_ID`, `API_HASH`
+and `BOT_TOKEN` were already provided as environment variables, Telegram counts as
+configured and the wizard is skipped automatically — you only still need `ADMIN_IDS`
+(and optional targets), which **Setup** in the dashboard nav can set later.
 
 Logs and common operations:
 
@@ -144,7 +158,11 @@ GitHub Actions workflow. No local build is required.
 1. In CasaOS open **App Store → Custom Install → Import Docker Compose** and paste
    [`deploy/casaos-compose.yml`](deploy/casaos-compose.yml).
 2. (Recommended) Set `WEB_PASSWORD` in the **web** service environment variables.
-   The worker does not use it; its settings are only `PUID` and `PGID`.
+   The worker does not use it. Optionally also fill `API_ID`, `API_HASH` and
+   `BOT_TOKEN` in **both** services (empty by default) — when all three are
+   set in both, they are synced into the shared `data/.env` at startup and
+   the initial Setup wizard can be skipped. Their settings are otherwise
+   only `PUID` and `PGID`, which must match.
 3. Start/install the app.
 
 Keep `PUID` and `PGID` the same in both services. They must match, because both
@@ -164,13 +182,19 @@ the container runs, compare `docker inspect -f '{{.Image}}' tg-uploader-worker`
 with the digest shown at the end of the GitHub Actions run.
 4. Open `http://<casaos-ip>:8035/tg/` and sign in (use the password you set, or the generated one
    from `/DATA/AppData/tg-uploader/data/SECRETS.txt`).
-5. The web UI will open the **Setup** wizard. Enter:
+5. Unless `API_ID`, `API_HASH` and `BOT_TOKEN` were all filled in as
+   environment variables in step 2 (then Telegram is already configured and
+   this step is skipped), the web UI opens the **Setup** wizard. Enter:
    - `API_ID` and `API_HASH` from <https://my.telegram.org/apps>
    - `BOT_TOKEN` from @BotFather
    - `ADMIN_IDS` (your Telegram numeric user ID; send `/id` to the bot after it starts)
    - optional `DEFAULT_TARGET` / `TARGET_CHANNELS` (channel `@username` or `-100...` ID)
-6. Click **Save setup**. The worker picks up the credentials automatically; the daemon should go
-   online within ~10 seconds.
+
+   If the credentials came from the environment, only `ADMIN_IDS` and the
+   optional targets still need attention — open **Setup** from the dashboard
+   nav anytime (it shows the env-provided values).
+6. Click **Save setup** (when using the wizard). The worker picks up the
+   credentials automatically; the daemon should go online within ~10 seconds.
 
 Other people can click **sign in with Telegram** on the login page (unless
 `ALLOW_TELEGRAM_SIGNUP=false`). They complete the normal Telegram phone/code/2FA flow; new
@@ -292,8 +316,8 @@ Important values:
 
 | Variable | Purpose |
 | --- | --- |
-| `API_ID`, `API_HASH` | MTProto application credentials from my.telegram.org |
-| `BOT_TOKEN` | Bot token from BotFather |
+| `API_ID`, `API_HASH` | MTProto application credentials from my.telegram.org; may be supplied as Docker/Compose/CasaOS environment variables (empty by default) — non-empty values take precedence over `data/.env`, are synced into it at startup, and skip the initial Setup wizard when all three credentials are present |
+| `BOT_TOKEN` | Bot token from BotFather; same environment-variable handling as `API_ID`/`API_HASH` |
 | `ADMIN_IDS` | Comma-separated Telegram numeric user IDs allowed to use the bot |
 | `DEFAULT_TARGET` | Fallback target(s), e.g. `@channel` or `-1001234567890`; comma-separate several |
 | `TARGET_CHANNELS` | Channels shown in the web picker; IDs or `@usernames`, comma-separated |
@@ -529,8 +553,9 @@ proxy in front must allow the same size.
 Host: start `tgapp`, or run `php bin/daemon.php`. Check `journalctl -u tgapp` and
 `/home/tgapp/.tgapp/logs/daemon.log`.
 Docker: `docker compose logs -f worker` and `make web-logs`. The worker waits for credentials
-until `data/.env` contains `API_ID`, `API_HASH`, and `BOT_TOKEN`; then restart with
-`docker compose restart worker`.
+until `API_ID`, `API_HASH`, and `BOT_TOKEN` are present — in `data/.env` or as container
+environment variables (which are synced into `data/.env` at startup); then restart with
+`docker compose restart worker` if needed.
 
 **Docker: permission denied connecting to the Docker daemon.**
 Add your user to the `docker` group and log in again, or run Compose with `sudo`:

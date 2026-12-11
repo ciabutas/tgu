@@ -12,6 +12,9 @@ services:
       - PGID=1000
       - PUID=1000
       - WEB_PASSWORD=${WEB_PASSWORD:-}
+      - API_ID=${API_ID:-}
+      - API_HASH=${API_HASH:-}
+      - BOT_TOKEN=${BOT_TOKEN:-}
     init: true
     healthcheck:
       test:
@@ -40,6 +43,15 @@ services:
         - container: WEB_PASSWORD
           description:
             en_us: Web panel login password (optional; overrides WEB_PASSWORD_HASH).
+        - container: API_ID
+          description:
+            en_us: Telegram API_ID from my.telegram.org/apps (optional; leave empty to use the Setup wizard).
+        - container: API_HASH
+          description:
+            en_us: Telegram API_HASH from my.telegram.org/apps (optional; leave empty to use the Setup wizard).
+        - container: BOT_TOKEN
+          description:
+            en_us: Telegram bot token from @BotFather (optional; leave empty to use the Setup wizard). If API_ID, API_HASH and BOT_TOKEN are all filled, the initial Setup wizard can be skipped.
         - container: PUID
           description:
             en_us: User ID that owns /data files (usually 1000 on CasaOS).
@@ -68,6 +80,9 @@ services:
     environment:
       - PGID=1000
       - PUID=1000
+      - API_ID=${API_ID:-}
+      - API_HASH=${API_HASH:-}
+      - BOT_TOKEN=${BOT_TOKEN:-}
     init: true
     image: ghcr.io/ciabutas/tgu:latest
     restart: unless-stopped
@@ -82,6 +97,15 @@ services:
         target: /data
     x-casaos:
       envs:
+        - container: API_ID
+          description:
+            en_us: Telegram API_ID from my.telegram.org/apps (optional; must match the web service).
+        - container: API_HASH
+          description:
+            en_us: Telegram API_HASH from my.telegram.org/apps (optional; must match the web service).
+        - container: BOT_TOKEN
+          description:
+            en_us: Telegram bot token from @BotFather (optional; must match the web service).
         - container: PUID
           description:
             en_us: User ID that owns /data files (must match the web service).
@@ -101,9 +125,11 @@ x-casaos:
   description:
     en_us: Self-hosted Telegram uploader powered by MadelineProto. Upload files up
       to 2 GB through a bot, with a web panel, queue, multi-channel targets, and
-      yt-dlp/URL support. After install open the web panel and complete the Setup
-      wizard (API_ID/API_HASH/BOT_TOKEN/ADMIN_IDS). No manual .env editing needed.
-      Stop any host daemon using the same bot token before starting the worker.
+      yt-dlp/URL support. Telegram credentials can be supplied as API_ID,
+      API_HASH and BOT_TOKEN environment variables (empty by default); when all
+      three are filled the initial Setup wizard can be skipped, otherwise open
+      the web panel and complete it. No manual .env editing needed. Stop any
+      host daemon using the same bot token before starting the worker.
   developer: tg-uploader
   icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
   index: /tg/

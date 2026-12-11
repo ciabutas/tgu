@@ -24,6 +24,19 @@ $ytdlpBin = (string) (getenv('YTDLP_BIN') ?: '/usr/bin/yt-dlp');
 $ffmpegBin = (string) (getenv('FFMPEG_BIN') ?: '/usr/bin/ffmpeg');
 $ffprobeBin = (string) (getenv('FFPROBE_BIN') ?: '/usr/bin/ffprobe');
 $allowedLocalRoots = (string) (getenv('ALLOWED_LOCAL_ROOTS') ?: \TgApp\Config::homeDir());
+// Telegram credentials may be provided as environment variables (Docker /
+// Compose / CasaOS). When set, they are written into the generated .env and
+// the web Setup wizard can be skipped; when empty/unset they are ignored so
+// values saved later by the wizard are never shadowed.
+$envCredentials = [];
+foreach (['API_ID', 'API_HASH', 'BOT_TOKEN'] as $credKey) {
+    $credValue = trim((string) (getenv($credKey) ?: ($_SERVER[$credKey] ?? '')));
+    $credValue = preg_replace('/\s+/', '', $credValue) ?? '';
+    if ($credValue !== '') {
+        $envCredentials[$credKey] = $credValue;
+    }
+}
+$hasAllCredentials = count($envCredentials) === 3;
 foreach (['', '/sessions', '/db', '/logs', '/tmp', '/chunks', '/downloads', '/web-sessions'] as $sub) {
     $dir = $runtime . $sub;
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
@@ -36,8 +49,30 @@ foreach (['', '/sessions', '/db', '/logs', '/tmp', '/chunks', '/downloads', '/we
 
 $envFile = $runtime . '/.env';
 if (is_file($envFile)) {
+    // Sync any non-empty credential environment variables into the existing
+    // file (other settings are left untouched). This covers installing
+    // first and adding API_ID/API_HASH/BOT_TOKEN to the container
+    // environment later; the values are never printed.
+    if ($envCredentials !== []) {
+        $lines = file($envFile, FILE_IGNORE_NEW_LINES) ?: [];
+        $seen = [];
+        foreach ($lines as $index => $line) {
+            if (preg_match('/^\s*([A-Z][A-Z0-9_]*)\s*=/', $line, $m) && isset($envCredentials[$m[1]])) {
+                $lines[$index] = $m[1] . '=' . $envCredentials[$m[1]];
+                $seen[$m[1]] = true;
+            }
+        }
+        foreach ($envCredentials as $credKey => $credValue) {
+            if (!isset($seen[$credKey])) {
+                $lines[] = $credKey . '=' . $credValue;
+            }
+        }
+        file_put_contents($envFile, implode("\n", $lines) . "\n", LOCK_EX);
+        @chmod($envFile, 0600);
+        echo 'Synced credential environment variable(s) into .env: ' . implode(', ', array_keys($envCredentials)) . "\n";
+    }
     echo "Existing .env found: {$envFile}\n";
-    echo "Not overwriting it. Fill in API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS and DEFAULT_TARGET.\n";
+    echo "Other settings were not overwritten. Fill in any missing API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS and DEFAULT_TARGET.\n";
     echo "Secrets file (if created earlier): {$runtime}/SECRETS.txt\n";
     exit(0);
 }
@@ -52,11 +87,18 @@ if ($providedPassword !== '') {
 $apiToken = bin2hex(random_bytes(32));
 $hash = password_hash($password, PASSWORD_DEFAULT);
 
+$inlineApiId = $envCredentials['API_ID'] ?? '';
+$inlineApiHash = $envCredentials['API_HASH'] ?? '';
+$inlineBotToken = $envCredentials['BOT_TOKEN'] ?? '';
+
 $template = <<<ENV
 # Telegram credentials (required). Get them at https://my.telegram.org/apps
-API_ID=
-API_HASH=
-BOT_TOKEN=
+# They may also be supplied as Docker/Compose/CasaOS environment variables;
+# non-empty environment values take precedence over the values below, and
+# when all three are provided the Setup wizard can be skipped.
+API_ID={$inlineApiId}
+API_HASH={$inlineApiHash}
+BOT_TOKEN={$inlineBotToken}
 
 # Comma-separated Telegram numeric user IDs allowed to control the bot and web panel.
 # Send /id to the bot after starting it to find yours.
@@ -144,7 +186,11 @@ if ($providedPassword !== '') {
     echo "Generated web password and API token in {$runtime}/SECRETS.txt (0600)\n";
 }
 echo "\nNext steps:\n";
-echo "  1. Edit {$envFile}: API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET\n";
+if ($hasAllCredentials) {
+    echo "  1. API_ID, API_HASH and BOT_TOKEN were taken from the environment; the Setup wizard's Telegram section can be skipped. ADMIN_IDS (and optional targets) can still be set in the wizard or in {$envFile}.\n";
+} else {
+    echo "  1. Edit {$envFile} or open the web Setup wizard: API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS, DEFAULT_TARGET\n";
+}
 echo "  2. php bin/check.php\n";
 echo "  3. Start the bot: php bin/daemon.php\n";
 if ($providedPassword === '') {

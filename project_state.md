@@ -153,8 +153,17 @@ chmod 700 /home/tgapp/.tgapp
 chmod 600 /home/tgapp/.tgapp/.env /home/tgapp/.tgapp/SECRETS.txt
 ```
 
-`bin/setup.php` is safe to re-run: it does **not** overwrite an existing `.env`. In Docker,
-the same paths live under `/data`, and the setup wizard writes `/data/.env`.
+`bin/setup.php` is safe to re-run: it does **not** overwrite an existing `.env` settings,
+except that non-empty `API_ID`/`API_HASH`/`BOT_TOKEN` environment variables are synced
+into it (values are never printed). In Docker, the same paths live under `/data`, and the
+setup wizard writes `/data/.env`. The same three variables may be passed as container
+environment variables (empty by default in `docker-compose.yml` and
+`deploy/casaos-compose.yml`); non-empty values take precedence over `.env`, are synced
+into it by the entrypoint's `bin/setup.php` run, and when all three are present
+`telegramConfigured()` is true so the initial Setup wizard is skipped (the dashboard no
+longer redirects to `/setup`; `ADMIN_IDS` can still be set there later). Empty container
+values never shadow `.env` — `Config::load()` snapshots only non-empty process env vars,
+loads `.env` mutably (superglobals only, no `putenv`), then restores the snapshot.
 
 The runtime tree (created by setup and `Config` on first load):
 
@@ -346,7 +355,9 @@ Deployment files:
 CasaOS quick start:
 
 1. Import `deploy/casaos-compose.yml` (or create the two services manually) and set
-   `WEB_PASSWORD` in the stack environment.
+   `WEB_PASSWORD` in the stack environment. Optionally also fill `API_ID`, `API_HASH`
+   and `BOT_TOKEN` (empty by default) in **both** services — when all three are set,
+   they are synced into the shared `data/.env` at startup and step 3's wizard is skipped.
 2. Pull and recreate from the registry:
 
 ```bash
@@ -354,7 +365,9 @@ docker compose -f deploy/casaos-compose.yml pull
 docker compose -f deploy/casaos-compose.yml up -d
 ```
 
-3. Open `http://<casaos-ip>:8035/tg/`, log in with the owner password, and complete `/setup`.
+3. Open `http://<casaos-ip>:8035/tg/`, log in with the owner password, and complete `/setup`
+   (skipped automatically when `API_ID`/`API_HASH`/`BOT_TOKEN` were provided as
+   environment variables; then only `ADMIN_IDS`/targets remain, settable via **Setup**).
 4. Confirm the worker is online:
 
 ```bash
@@ -368,10 +381,14 @@ Docker notes:
   share `.env`, SQLite, the bot session, per-user sessions, and logs.
 - `WEB_PASSWORD` is passed as an environment variable and takes precedence over
   `WEB_PASSWORD_HASH`. Without it, read the generated password from `data/SECRETS.txt`.
+- `API_ID`/`API_HASH`/`BOT_TOKEN` may likewise be passed as (empty-by-default) environment
+  variables in both services; non-empty values win over `data/.env`, are synced into it
+  by the entrypoint, and skip the initial Setup wizard when all three are filled.
 - The CasaOS compose template maps web port `8035`; local Compose defaults to `8080`
   (`TGAPP_PORT` overrides it).
-- The worker waits for Telegram credentials and does not need a local build. The web
-  container runs `bin/setup.php`/entrypoint bootstrap when `.env` is missing.
+- The worker waits for Telegram credentials and does not need a local build. Both
+  containers run the idempotent `bin/setup.php` bootstrap (under a flock on every start):
+  it creates `.env` when missing and syncs any non-empty credential environment variables.
 - The Setup page’s **Restart worker** button writes `daemon_restart_requested`; the worker
   exits when idle and Docker’s restart policy/supervisor brings it back.
 - Do not run the host `tgapp` service and the Docker worker at the same time — both would
@@ -491,6 +508,7 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `TARGET_CHANNELS` | comma/space-separated channel IDs or `@usernames` shown in the owner picker; titles come from Bot API `getChat` |
 | `ADMIN_IDS` | comma-separated Telegram **user** IDs allowed to control the bot; never put channel IDs here |
 | `ALLOW_TELEGRAM_SIGNUP` | `true`; enables `/telegram` registration. New users are still `pending` until the owner approves them at `/users` |
+| `API_ID` / `API_HASH` / `BOT_TOKEN` | Telegram credentials; may be supplied as Docker/Compose/CasaOS environment variables (empty by default) instead of `.env` — non-empty env values take precedence, sync into `.env` at container startup, and when all three are set the initial Setup wizard is skipped |
 | `WEB_PASSWORD` | optional plaintext login password; convenient as a Docker/Compose variable (and the setup wizard) and takes precedence over `WEB_PASSWORD_HASH` |
 | `WEB_PASSWORD_HASH` | generated hash used when `WEB_PASSWORD` is empty |
 | `ALLOWED_LOCAL_ROOTS` | `/home/tgapp`; local/watch/CLI paths must resolve inside this |
@@ -727,6 +745,9 @@ Keep these when rebuilding or refactoring:
 - **Setup is owner-only and writes `.env`.** `/setup` edits the runtime file; `index.php`/`App`
   calls `Config::resetInstance()` so changes apply on the next request without an FPM restart.
   The worker still needs a restart for path/config changes, hence the restart button.
+  Non-empty `API_ID`/`API_HASH`/`BOT_TOKEN` process env vars (Docker/CasaOS) override the
+  saved values and make `telegramConfigured()` true (wizard skipped); empty ones are
+  ignored so wizard-saved `.env` values remain effective. See `Config::processEnvSnapshot()`.
 - **Telegram users are separate from the bot.** `/telegram` performs phone/code/2FA login and
   stores a per-user MadelineProto session in `user-sessions/`; uploads still go through the
   shared bot token/session. This is discovery/login only, not a second uploader.
@@ -782,7 +803,7 @@ Keep these when rebuilding or refactoring:
 | `MEDIA_INVALID` on re-send | expired `file_reference` or high-level `BotApiFileId` path | Keep `inputDocument` path; re-fetch/forward the media again |
 | Video arrives as a document | codec/container not Telegram-compatible (often AV1/VP9/Opus from YouTube) | Keep `AUTO_REMUX=true` and `AUTO_TRANSCODE=true`; `yt-dlp` prefers H.264/AAC where available; the job `note`/panel explains the fallback |
 | yt-dlp site fails | outdated `yt-dlp`, missing cookies, region/age/login restriction | Update standalone `yt-dlp`; set `YTDLP_COOKIES`; keep `ALLOW_YTDLP=true` |
-| CasaOS worker offline after deploy | old image without the fix, missing `/data/.env`, stale bot session, or host worker owns the token | Pull a current `ghcr.io/ciabutas/tgu`, check `/setup`, inspect `docker logs tg-uploader-worker`, stop the host worker |
+| CasaOS worker offline after deploy | old image without the fix, missing credentials in `/data/.env` **and** container env (`API_ID`/`API_HASH`/`BOT_TOKEN`), stale bot session, or host worker owns the token | Pull a current `ghcr.io/ciabutas/tgu`, check `/setup` and both services' environment, inspect `docker logs tg-uploader-worker`, stop the host worker |
 | Setup **Restart worker** leaves it down | no supervisor (bare `php bin/daemon.php`) | Use systemd `Restart=always` or Docker restart policy; then start the worker |
 | Telegram user stays pending | new registrations require owner approval | Open `/users` as owner and click **Approve** |
 | User sees `add bot as admin` | Bot API could not verify `getChatMember` or bot lacks post permission | Add the bot as channel admin with “Post messages”, then click **Refresh channels** |

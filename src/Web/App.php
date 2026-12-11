@@ -1152,9 +1152,12 @@ final class App
     private function saveSetup(): void
     {
         $env = $this->readEnvMap();
-        $apiId = trim((string) ($_POST['api_id'] ?? ''));
-        $apiHash = trim((string) ($_POST['api_hash'] ?? ''));
-        $botToken = trim((string) ($_POST['bot_token'] ?? ''));
+        // Empty fields fall back to the currently effective values, which
+        // may come from Docker/CasaOS environment variables, so env-managed
+        // installs can update ADMIN_IDS/targets without retyping secrets.
+        $apiId = trim((string) ($_POST['api_id'] ?? '')) ?: ($this->config->apiId > 0 ? (string) $this->config->apiId : '');
+        $apiHash = trim((string) ($_POST['api_hash'] ?? '')) ?: $this->config->apiHash;
+        $botToken = trim((string) ($_POST['bot_token'] ?? '')) ?: $this->config->botToken;
         $adminIds = trim((string) ($_POST['admin_ids'] ?? ''));
         $defaultTarget = trim((string) ($_POST['default_target'] ?? ''));
         $targetChannels = trim((string) ($_POST['target_channels'] ?? ''));
@@ -1248,21 +1251,34 @@ final class App
         $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
         $env = $this->readEnvMap();
 
-        $current = function (string $key, string $default = '') use ($values, $env): string {
+        // Prefer the effective (already loaded) value when the .env file
+        // entry is empty, so credentials provided via Docker/CasaOS
+        // environment variables are shown instead of blank fields.
+        $effective = function (string $key, string $configValue) use ($values, $env): string {
             if (array_key_exists($key, $values)) {
                 return (string) $values[$key];
             }
-            return (string) ($env[$key] ?? $default);
+            $lowerKey = strtolower($key);
+            if (array_key_exists($lowerKey, $values)) {
+                return (string) $values[$lowerKey];
+            }
+            $fileValue = trim((string) ($env[$key] ?? ''));
+            return $fileValue !== '' ? $fileValue : $configValue;
         };
-
-        $apiId = Util::e($current('api_id', (string) ($env['API_ID'] ?? ($this->config->apiId > 0 ? $this->config->apiId : ''))));
-        $apiHash = Util::e($current('api_hash', (string) ($env['API_HASH'] ?? '')));
-        $botToken = Util::e($current('bot_token', (string) ($env['BOT_TOKEN'] ?? '')));
-        $adminIds = Util::e($current('admin_ids', (string) ($env['ADMIN_IDS'] ?? implode(',', $this->config->adminIds))));
-        $defaultTarget = Util::e($current('default_target', (string) ($env['DEFAULT_TARGET'] ?? $this->config->defaultTarget)));
-        $targetChannels = Util::e($current('target_channels', (string) ($env['TARGET_CHANNELS'] ?? implode(',', $this->config->targetChannels))));
+        $apiId = Util::e($effective('API_ID', $this->config->apiId > 0 ? (string) $this->config->apiId : ''));
+        $apiHash = Util::e($effective('API_HASH', $this->config->apiHash));
+        $botToken = Util::e($effective('BOT_TOKEN', $this->config->botToken));
+        $adminIds = Util::e($effective('ADMIN_IDS', implode(',', $this->config->adminIds)));
+        $defaultTarget = Util::e($effective('DEFAULT_TARGET', $this->config->defaultTarget));
+        $targetChannels = Util::e($effective('TARGET_CHANNELS', implode(',', $this->config->targetChannels)));
 
         $passwordEnvSet = trim((string) (getenv('WEB_PASSWORD') ?: ($_ENV['WEB_PASSWORD'] ?? $_SERVER['WEB_PASSWORD'] ?? ''))) !== '';
+        $credsEnvManaged = trim((string) (getenv('API_ID') ?: ($_ENV['API_ID'] ?? $_SERVER['API_ID'] ?? ''))) !== ''
+            || trim((string) (getenv('API_HASH') ?: ($_ENV['API_HASH'] ?? $_SERVER['API_HASH'] ?? ''))) !== ''
+            || trim((string) (getenv('BOT_TOKEN') ?: ($_ENV['BOT_TOKEN'] ?? $_SERVER['BOT_TOKEN'] ?? ''))) !== '';
+        $credsManagedHtml = $credsEnvManaged
+            ? '<p class="muted">Some Telegram credentials are provided as environment variables (Docker/CasaOS) and take precedence over the values saved here. If all three are set, this wizard can be skipped on first run.</p>'
+            : '';
         $needsPassword = !$this->webPasswordConfigured() && !$passwordEnvSet;
         $passwordBlock = '';
         if ($needsPassword) {
@@ -1343,6 +1359,7 @@ HTML;
 
     <h2>1. Telegram app</h2>
     <p class="muted">Create an app at <a href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">my.telegram.org/apps</a> and copy the values.</p>
+    {$credsManagedHtml}
     <label>API_ID
       <input type="text" name="api_id" inputmode="numeric" pattern="[0-9]+" required value="{$apiId}" placeholder="12345678">
     </label>

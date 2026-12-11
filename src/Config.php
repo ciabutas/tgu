@@ -8,6 +8,8 @@ use Dotenv\Dotenv;
  * Runtime configuration, loaded from ~/.tgapp/.env (or TGAPP_RUNTIME).
  *
  * The .env file lives outside the document root and is chmod 0600.
+ * Non-empty process environment variables (Docker/Compose/CasaOS/shell)
+ * take precedence over .env values; empty ones do not shadow them.
  */
 final class Config
 {
@@ -78,7 +80,18 @@ final class Config
 
         $envFile = $runtimeDir . '/.env';
         if (is_file($envFile)) {
-            Dotenv::createImmutable($runtimeDir, '.env')->safeLoad();
+            // Precedence: a non-empty process environment variable (Docker /
+            // Compose / CasaOS / shell export) wins over the .env file, while
+            // an empty or unset one must not shadow values saved in .env by
+            // the setup wizard. Snapshot non-empty values, load the file
+            // mutably ( superglobals only, no putenv, so per-request web
+            // reloads stay fresh), then restore the snapshot.
+            $processEnv = self::processEnvSnapshot();
+            Dotenv::createMutable($runtimeDir, '.env')->safeLoad();
+            foreach ($processEnv as $key => $value) {
+                $_ENV[$key] = $value;
+                $_SERVER[$key] = $value;
+            }
         }
 
         $sessionDir = self::stringEnv('SESSION_DIR', $runtimeDir . '/sessions');
@@ -232,7 +245,8 @@ final class Config
         }
         if ($missing !== []) {
             throw new \RuntimeException(
-                'Missing Telegram credentials in ' . $this->runtimeDir . '/.env: ' . implode(', ', $missing)
+                'Missing Telegram credentials (' . implode(', ', $missing)
+                . '): set them in ' . $this->runtimeDir . '/.env or as environment variables'
             );
         }
     }
@@ -276,6 +290,48 @@ final class Config
             }
         }
         return $roots === [] ? [self::homeDir()] : $roots;
+    }
+
+    /**
+     * Non-empty values already present in the process environment
+     * ($_ENV/$_SERVER/getenv), keyed by variable name. Empty strings are
+     * excluded on purpose: Compose files pass e.g. API_ID=${API_ID:-} by
+     * default, and that empty value must not hide .env settings.
+     *
+     * @return array<string,string>
+     */
+    private static function processEnvSnapshot(): array
+    {
+        $keys = [];
+        foreach (array_keys($_ENV) as $key) {
+            $keys[(string) $key] = true;
+        }
+        foreach (array_keys($_SERVER) as $key) {
+            $keys[(string) $key] = true;
+        }
+        $all = getenv();
+        if (is_array($all)) {
+            foreach (array_keys($all) as $key) {
+                $keys[(string) $key] = true;
+            }
+        }
+
+        $snapshot = [];
+        foreach (array_keys($keys) as $key) {
+            if (!preg_match('/^[A-Z][A-Z0-9_]*$/', $key)) {
+                continue;
+            }
+            $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
+            if ($value === false || $value === null || !is_scalar($value)) {
+                continue;
+            }
+            $value = (string) $value;
+            if (trim($value) === '') {
+                continue;
+            }
+            $snapshot[$key] = $value;
+        }
+        return $snapshot;
     }
 
     private static function stringEnv(string $key, string $default): string

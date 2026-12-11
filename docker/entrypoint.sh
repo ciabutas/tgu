@@ -70,22 +70,30 @@ fi
 # read-only for the app user, so link the name to the writable log directory.
 ln -sfn "$RUNTIME/logs/MadelineProto.log" "$APP_DIR/MadelineProto.log" 2>/dev/null || true
 
+# bin/setup.php is idempotent: it creates .env on first run and, when
+# API_ID/API_HASH/BOT_TOKEN are provided as (non-empty) environment
+# variables, syncs those three values into an existing .env. Running it on
+# every start lets credentials added to the container environment later
+# take effect, and when all three are set the Setup wizard can be skipped.
+exec 9>"$RUNTIME/.setup.lock"
+flock 9
 if [ ! -f "$RUNTIME/.env" ]; then
-    exec 9>"$RUNTIME/.setup.lock"
-    flock 9
-    if [ ! -f "$RUNTIME/.env" ]; then
-        log "No $RUNTIME/.env found; creating it with bin/setup.php"
-        (
-            APP_URL="${APP_URL:-http://localhost:8080/tg}"
-            ALLOWED_LOCAL_ROOTS="${ALLOWED_LOCAL_ROOTS:-/data}"
-            export APP_URL ALLOWED_LOCAL_ROOTS
-            run_as_app php "$APP_DIR/bin/setup.php"
-        ) || true
-    fi
-    flock -u 9
-    exec 9>&-
-    rm -f "$RUNTIME/.setup.lock"
+    log "No $RUNTIME/.env found; creating it with bin/setup.php"
+else
+    log "Checking runtime configuration with bin/setup.php"
 fi
+(
+    APP_URL="${APP_URL:-http://localhost:8080/tg}"
+    ALLOWED_LOCAL_ROOTS="${ALLOWED_LOCAL_ROOTS:-/data}"
+    API_ID="${API_ID:-}"
+    API_HASH="${API_HASH:-}"
+    BOT_TOKEN="${BOT_TOKEN:-}"
+    export APP_URL ALLOWED_LOCAL_ROOTS API_ID API_HASH BOT_TOKEN
+    run_as_app php "$APP_DIR/bin/setup.php"
+) || true
+flock -u 9
+exec 9>&-
+rm -f "$RUNTIME/.setup.lock"
 
 if [ ! -f "$RUNTIME/.env" ]; then
     log "Setup did not create $RUNTIME/.env; check permissions and the build log."

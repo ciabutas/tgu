@@ -11,6 +11,14 @@ x-tgapp: &tgapp
     # Optional plaintext web login password. Pass it through the shell/UI instead
     # of committing it. When set, it takes precedence over WEB_PASSWORD_HASH.
     WEB_PASSWORD: ${WEB_PASSWORD:-}
+    # Optional Telegram credentials. Leave empty (the default) to enter them
+    # later in the web Setup wizard, which saves them to data/.env. When all
+    # three are set, they are synced into data/.env at startup and the
+    # initial Setup wizard can be skipped. Non-empty values take precedence
+    # over data/.env; do not commit real values.
+    API_ID: ${API_ID:-}
+    API_HASH: ${API_HASH:-}
+    BOT_TOKEN: ${BOT_TOKEN:-}
     # Leave empty to use the owner of ./data. Set these only to override it.
     PUID: ${PUID:-}
     PGID: ${PGID:-}

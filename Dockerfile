@@ -22,7 +22,13 @@ LABEL org.opencontainers.image.title="TG Uploader" \
       org.opencontainers.image.source="https://github.com/ciabutas/tgu"
 
 # Container-specific paths and binaries. These deliberately take precedence over
-# host paths in an existing /data/.env (phpdotenv is loaded immutably).
+# host paths in an existing /data/.env.
+# API_ID, API_HASH and BOT_TOKEN are intentionally not baked into the image:
+# pass them as container environment variables (see docker-compose.yml /
+# deploy/casaos-compose.yml, empty by default). Non-empty values take
+# precedence over /data/.env and are synced into it by the entrypoint, so
+# when all three are set the Setup wizard can be skipped; empty values never
+# shadow values saved by the wizard.
 # ALLOWED_LOCAL_ROOTS is intentionally not set here: customize it in /data/.env
 # when mounting watched folders.
 ENV TGAPP_RUNTIME=/data \
