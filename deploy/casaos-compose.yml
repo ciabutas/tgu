@@ -131,7 +131,7 @@ x-casaos:
       the web panel and complete it. No manual .env editing needed. Stop any
       host daemon using the same bot token before starting the worker.
   developer: tg-uploader
-  icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/telegram.png
+  icon: https://cdn.jsdelivr.net/gh/ciabutas/tgu@main/assets/icon.svg
   index: /tg/
   main: web
   port_map: "8035"

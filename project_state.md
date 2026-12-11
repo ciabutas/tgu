@@ -384,6 +384,11 @@ Docker notes:
 - `API_ID`/`API_HASH`/`BOT_TOKEN` may likewise be passed as (empty-by-default) environment
   variables in both services; non-empty values win over `data/.env`, are synced into it
   by the entrypoint, and skip the initial Setup wizard when all three are filled.
+- App icon: `assets/favicon.svg` (verbatim `currentColor` artwork, used by all web pages)
+  and `assets/icon.svg` (same paths with `color="#54a9eb"` baked in for externally loaded
+  `<img>` contexts). CasaOS `x-casaos.icon` points at
+  `https://cdn.jsdelivr.net/gh/ciabutas/tgu@main/assets/icon.svg`, so it only updates
+  after pushing to GitHub (and jsDelivr cache expiry).
 - The CasaOS compose template maps web port `8035`; local Compose defaults to `8080`
   (`TGAPP_PORT` overrides it).
 - The worker waits for Telegram credentials and does not need a local build. Both
