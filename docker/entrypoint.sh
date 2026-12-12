@@ -2,7 +2,7 @@
 set -eu
 umask 0077
 
-APP_DIR="${APP_DIR:-/var/www/html/tg}"
+APP_DIR="${APP_DIR:-/var/www/html}"
 RUNTIME="${TGAPP_RUNTIME:-/data}"
 
 log() {
@@ -83,7 +83,7 @@ else
     log "Checking runtime configuration with bin/setup.php"
 fi
 (
-    APP_URL="${APP_URL:-http://localhost:8080/tg}"
+    APP_URL="${APP_URL:-http://localhost:8080}"
     ALLOWED_LOCAL_ROOTS="${ALLOWED_LOCAL_ROOTS:-/data}"
     API_ID="${API_ID:-}"
     API_HASH="${API_HASH:-}"

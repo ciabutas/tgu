@@ -1,13 +1,14 @@
 name: tg-uploader
 services:
   web:
+    cpu_shares: 90
     command:
       - web
     container_name: tg-uploader-web
     deploy:
       resources:
         limits:
-          memory: 8192M
+          memory: 4096M
     environment:
       - PGID=1000
       - PUID=1000
@@ -21,12 +22,15 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - curl -fsS 'http://127.0.0.1/tg/index.php?r=%2Fhealth' >/dev/null
+        - curl -fsS 'http://127.0.0.1/health' >/dev/null
       timeout: 5s
       interval: 30s
       retries: 3
       start_period: 30s
     image: ghcr.io/ciabutas/tgu:latest
+    init: true
+    labels:
+      icon: https://cdn.jsdelivr.net/gh/ciabutas/tgu@main/assets/icon.svg
     ports:
       - target: 80
         published: "8035"
@@ -56,7 +60,7 @@ services:
             en_us: Telegram bot token from @BotFather (optional; leave empty to use the Setup wizard). If API_ID, API_HASH and BOT_TOKEN are all filled, the initial Setup wizard can be skipped.
         - container: GOOGLE_CLIENT_ID
           description:
-            en_us: Google OAuth client ID (optional; leave empty to disable Google sign-in). Users can link a Google account and sign in with it. Register redirect URI http://<casaos-ip>:8035/tg/index.php?r=%2Fgoogle%2Fcallback in Google Cloud Console.
+            en_us: Google OAuth client ID (optional; leave empty to disable Google sign-in). Users can link a Google account and sign in with it. Register redirect URI http://<casaos-ip>:8035/google/callback in Google Cloud Console.
         - container: GOOGLE_CLIENT_SECRET
           description:
             en_us: Google OAuth client secret (optional; must be set together with GOOGLE_CLIENT_ID, or leave both empty to disable Google sign-in).
@@ -74,26 +78,27 @@ services:
         - container: /data
           description:
             en_us: Persistent runtime data (.env, session, SQLite DB, logs, uploads).
+    devices: []
+    cap_add: []
+    network_mode: bridge
+    privileged: false
   worker:
+    cpu_shares: 90
     command:
       - worker
     container_name: tg-uploader-worker
-    # No depends_on: the worker has its own credential wait loop and can start
-    # independently of the web container. This avoids a failed web healthcheck
-    # or a CasaOS dependency parser keeping the worker from starting.
-    # No API_ID/API_HASH/BOT_TOKEN or GOOGLE_CLIENT_* here: the web
-    # entrypoint syncs them into the shared /data/.env, and the worker wait
-    # loop re-reads that file until the credentials are present (same reason
-    # WEB_PASSWORD is web-only). PUID/PGID are needed by both entrypoints.
     deploy:
       resources:
         limits:
-          memory: 8192M
+          memory: 4096M
     environment:
       - PGID=1000
       - PUID=1000
-    init: true
+    hostname: tg-uploader-worker
     image: ghcr.io/ciabutas/tgu:latest
+    init: true
+    labels:
+      icon: https://cdn.jsdelivr.net/gh/ciabutas/tgu@main/assets/icon.svg
     restart: unless-stopped
     stop_grace_period: 30s
     ulimits:
@@ -134,10 +139,11 @@ x-casaos:
       host daemon using the same bot token before starting the worker.
   developer: tg-uploader
   icon: https://cdn.jsdelivr.net/gh/ciabutas/tgu@main/assets/icon.svg
-  index: /tg/
+  index: /
   main: web
   port_map: "8035"
   scheme: http
+  store_app_id: tg-uploader
   tagline:
     en_us: Upload large files to Telegram channels via web panel or bot.
   title:

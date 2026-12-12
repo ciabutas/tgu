@@ -5,19 +5,21 @@ panel uses the session-based `/api/...` routes internally.
 
 ## Base URL and authentication
 
-The API root is `https://tg.example.com/tg/index.php?r=%2Fapi%2Fv1`; individual endpoints append
-their path to the encoded `r` value, as shown below. The `r` parameter is required by the
-current host nginx setup. Other query parameters (for example `limit`) can be sent normally
-after it. Docker's bundled nginx also accepts pretty paths such as `/tg/api/v1/health`.
+The API root is `https://tg.example.com/api/v1`; individual endpoints append their path, as
+shown below. If the app is installed under a subpath, include it in the base URL (for example
+`https://tg.example.com/tg/api/v1`). Docker's bundled nginx serves the app at the domain root.
 
 ```bash
 # Host install
 TOKEN=$(awk '/^API token:/ {print $3}' /home/tgapp/.tgapp/SECRETS.txt)
-BASE='https://tg.example.com/tg/index.php'
+BASE='https://tg.example.com/api/v1'
 
 # Docker install (default port 8080)
 # TOKEN=$(awk '/^API token:/ {print $3}' data/SECRETS.txt)
-# BASE='http://SERVER-IP:8080/tg/index.php'
+# BASE='http://SERVER-IP:8080/api/v1'
+
+# Subpath install
+# BASE='https://tg.example.com/tg/api/v1'
 ```
 
 Send the token on every `/api/v1` request:
@@ -29,10 +31,8 @@ Authorization: Bearer <API_TOKEN>
 `X-API-Token: <API_TOKEN>` is accepted as an alternative. Missing/invalid credentials return
 `401 {"error":"unauthorized"}`.
 
-There is also a small unauthenticated endpoint at
-`https://tg.example.com/tg/index.php?r=%2Fhealth` and a detailed authenticated one at
-`/api/v1/health`. The pretty path `/tg/health` works in the Docker image, or on the host after
-the optional nginx rewrite is enabled.
+There is also a small unauthenticated endpoint at `https://tg.example.com/health` and a
+detailed authenticated one at `/api/v1/health`.
 
 ## Job object
 
@@ -94,7 +94,7 @@ includes the delivered count in `error`.
 Unauthenticated and minimal; useful for a load balancer.
 
 ```bash
-curl -sS 'https://tg.example.com/tg/index.php?r=%2Fhealth'
+curl -sS 'https://tg.example.com/health'
 ```
 
 ### `GET /api/v1/health`
@@ -103,7 +103,7 @@ Authenticated. Checks the daemon heartbeat and available media tools.
 
 ```bash
 curl -sS -H "Authorization: Bearer $TOKEN" \
-  "$BASE?r=%2Fapi%2Fv1%2Fhealth"
+  "$BASE/health"
 ```
 
 ## Targets
@@ -117,7 +117,7 @@ startup, by `/channels` in the bot, or manually with `php bin/targets.php`.
 
 ```bash
 curl -sS -H "Authorization: Bearer $TOKEN" \
-  "$BASE?r=%2Fapi%2Fv1%2Ftargets"
+  "$BASE/targets"
 ```
 
 ```json
@@ -156,7 +156,7 @@ The `Idempotency-Key` HTTP header is also accepted. Response: `202 Accepted`.
 curl -sS -X POST \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  "$BASE?r=%2Fapi%2Fv1%2Fjobs" \
+  "$BASE/jobs" \
   -d '{
     "url": "https://vimeo.com/123456789",
     "type": "ytdlp",
@@ -192,7 +192,7 @@ Query parameters: `limit` (1-200, default 50), `offset` (default 0), optional `s
 
 ```bash
 curl -sS -H "Authorization: Bearer $TOKEN" \
-  "$BASE?r=%2Fapi%2Fv1%2Fjobs&limit=20&status=failed"
+  "$BASE/jobs?limit=20&status=failed"
 ```
 
 Response:
@@ -211,7 +211,7 @@ Response:
 
 ```bash
 curl -sS -H "Authorization: Bearer $TOKEN" \
-  "$BASE?r=%2Fapi%2Fv1%2Fjobs%2F42"
+  "$BASE/jobs/42"
 ```
 
 ### `GET /api/v1/jobs/<id>/wait`
@@ -222,7 +222,7 @@ still running.
 
 ```bash
 curl -sS -H "Authorization: Bearer $TOKEN" \
-  "$BASE?r=%2Fapi%2Fv1%2Fjobs%2F42%2Fwait&timeout=50"
+  "$BASE/jobs/42/wait?timeout=50"
 ```
 
 ### `POST /api/v1/jobs/<id>/cancel`
@@ -253,7 +253,7 @@ root and assembled only after the final chunk.
 curl -sS -X POST \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  "$BASE?r=%2Fapi%2Fv1%2Fuploads" \
+  "$BASE/uploads" \
   -d '{"name":"movie.mp4","size":2621440,"target":"@my_channel"}'
 ```
 
@@ -273,13 +273,12 @@ be exactly `chunk_size` bytes. The body is raw bytes, not multipart.
 
 ```bash
 UPLOAD_ID='59611db4baa9f634119240c821feb71b'
-r=$(printf '/api/v1/uploads/%s/0' "$UPLOAD_ID")
 
 curl -sS -X PUT \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/octet-stream' \
   --data-binary @chunk-0.bin \
-  "$BASE?r=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$r")"
+  "$BASE/uploads/$UPLOAD_ID/0"
 ```
 
 Response per chunk:
@@ -295,14 +294,14 @@ If a chunk fails or the upload is abandoned, delete it:
 
 ```bash
 curl -sS -X DELETE -H "Authorization: Bearer $TOKEN" \
-  "$BASE?r=%2Fapi%2Fv1%2Fuploads%2F$UPLOAD_ID"
+  "$BASE/uploads/$UPLOAD_ID"
 ```
 
 ### 3. Complete
 
 ```bash
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE?r=%2Fapi%2Fv1%2Fuploads%2F$UPLOAD_ID%2Fcomplete"
+  "$BASE/uploads/$UPLOAD_ID/complete"
 ```
 
 `201 Created`:

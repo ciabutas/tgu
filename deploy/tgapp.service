@@ -1,6 +1,6 @@
 [Unit]
 Description=TG Uploader Telegram bot and upload worker
-Documentation=https://tg.example.com/tg/
+Documentation=https://tg.example.com/
 After=network-online.target
 Wants=network-online.target
 

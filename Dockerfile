@@ -94,7 +94,7 @@ RUN chmod 0755 /usr/local/bin/tgapp-entrypoint \
     && nginx -t \
     && php-fpm -t
 
-WORKDIR /var/www/html/tg
+WORKDIR /var/www/html
 COPY --from=vendor /app/vendor ./vendor
 COPY index.php composer.json composer.lock .env.example ./
 COPY assets ./assets
@@ -102,9 +102,9 @@ COPY bin ./bin
 COPY bot ./bot
 COPY src ./src
 
-RUN chown -R root:root /var/www/html/tg \
-    && find /var/www/html/tg -type d -exec chmod 0755 {} + \
-    && find /var/www/html/tg -type f -exec chmod 0644 {} +
+RUN chown -R root:root /var/www/html \
+    && find /var/www/html -type d -exec chmod 0755 {} + \
+    && find /var/www/html -type f -exec chmod 0644 {} +
 
 EXPOSE 80
 

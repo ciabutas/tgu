@@ -21,7 +21,7 @@ x-tgapp: &tgapp
     BOT_TOKEN: ${BOT_TOKEN:-}
     # Optional Google sign-in (google/auth OAuth2). Both must be set or
     # neither; empty by default disables Google login/linking entirely.
-    # Register APP_URL/index.php?r=%2Fgoogle%2Fcallback as the redirect URI
+    # Register APP_URL/google/callback as the redirect URI
     # in Google Cloud Console. Synced into data/.env at startup.
     GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
     GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
@@ -48,7 +48,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - curl -fsS 'http://127.0.0.1/tg/index.php?r=%2Fhealth' >/dev/null
+        - curl -fsS 'http://127.0.0.1/health' >/dev/null
       interval: 30s
       timeout: 5s
       retries: 3

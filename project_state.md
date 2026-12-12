@@ -37,7 +37,7 @@ Output:
 
 | Item | Value |
 | --- | --- |
-| Public URL | `https://tg.example.com/tg/` |
+| Public URL | `https://tg.example.com/` (root; a `/tg` subpath is also supported) |
 | Source repositories | Gitea mirror (`http://GITEA-HOST:3000/OWNER/tg-uploader`) and GitHub `ciabutas/tgu` |
 | Project root | `/opt/tg-uploader` (example) |
 | Runtime root | `/home/tgapp/.tgapp` (`0700`, outside docroot) |
@@ -143,7 +143,7 @@ Composer.
 
 ### 4.3 Create the runtime outside the web root
 
-Preferred first run: open `/setup` in the browser (or `/tg/index.php?r=%2Fsetup`) and complete
+Preferred first run: open `/setup` in the browser and complete
 the form. It writes `.env` and generates secrets. On a host, `bin/setup.php` is the CLI
 fallback:
 
@@ -195,7 +195,7 @@ TARGET_CHANNELS=-100...,-100... # channels shown in the owner picker
 WEB_PASSWORD=                   # optional plaintext login password (wins over the hash)
 WEB_PASSWORD_HASH=...
 API_TOKEN=...
-APP_URL=https://tg.example.com/tg
+APP_URL=https://tg.example.com
 TGAPP_RUNTIME=/home/tgapp/.tgapp
 SESSION_PATH=/home/tgapp/.tgapp/sessions/bot.madeline
 USER_SESSION_DIR=/home/tgapp/.tgapp/user-sessions
@@ -296,29 +296,35 @@ If you move the runtime directory, update both `TGAPP_RUNTIME` and `ReadWritePat
 
 ### 4.8 nginx / PHP-FPM
 
-The app currently works **without a front-controller rewrite** by using query-string routes:
+The app generates path-based routes from `APP_URL`:
 
 ```text
-https://tg.example.com/tg/
-https://tg.example.com/tg/index.php?r=%2Flogin
-https://tg.example.com/tg/index.php?r=%2Fapi%2Fv1%2Fhealth
+https://tg.example.com/
+https://tg.example.com/login
+https://tg.example.com/api/v1/health
 ```
 
-The site's existing nginx config does not rewrite every `/tg/<path>` to `index.php`, so keep
-using the `?r=...` links unless you install the optional snippet.
+A `/tg` subpath works too: set `APP_URL=https://tg.example.com/tg` and the generated links become
+`/tg/login`, `/tg/api/v1/health`, and so on. The old `/index.php?r=...` form remains accepted
+for compatibility, but it is no longer generated.
 
-Optional pretty routes:
+Install the snippet that matches the public path, then reload nginx:
 
 ```bash
+# Root install (APP_URL=https://tg.example.com)
+sudo cp deploy/nginx-root.conf /etc/nginx/snippets/tgapp.conf
+
+# Subpath install (APP_URL=https://tg.example.com/tg)
 sudo cp deploy/nginx-tg.conf /etc/nginx/snippets/tgapp.conf
+
 # Include inside the tg.example.com server { ... } block:
 #   include /etc/nginx/snippets/tgapp.conf;
 sudo nginx -t
 sudo systemctl reload nginx
 ```
 
-The snippet also denies direct access to `/tg/bin/`, `/tg/src/`, `/tg/bot/`,
-`/tg/vendor/`, `/tg/deploy/`, and `/tg/docs/`. Keep those denials.
+The snippets also deny direct access to `/bin/`, `/src/`, `/bot/`, `/vendor/`, `/deploy/`,
+`/docs/`, and `/docker/` (with a `/tg` prefix in the subpath variant). Keep those denials.
 
 Browser uploads are sent in `WEB_CHUNK_SIZE` chunks (default **1 MiB**). Ensure nginx's
 `client_max_body_size` is at least that size; `2m` is safer than the default `1m`. If nginx
@@ -329,12 +335,12 @@ returns **413**, lower `WEB_CHUNK_SIZE` (for example `524288`) or raise
 
 ```bash
 # Unauthenticated health
-curl -fsS 'https://tg.example.com/tg/index.php?r=%2Fhealth'
+curl -fsS 'https://tg.example.com/health'
 
 # Authenticated API health
 TOKEN=$(awk '/^API token:/ {print $3}' /home/tgapp/.tgapp/SECRETS.txt)
-BASE='https://tg.example.com/tg/index.php'
-curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE?r=%2Fapi%2Fv1%2Fhealth"
+BASE='https://tg.example.com/api/v1'
+curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/health"
 
 # CLI queue test against a private test channel
 cd /opt/tg-uploader
@@ -354,7 +360,7 @@ Deployment files:
 - `deploy/casaos-compose.yml` — `web` + `worker`, shared CasaOS data directory, port `8035`
 - `docker-compose.yml` — local/self-hosted Compose equivalent
 - `Dockerfile` — multi-stage image (`composer:2` vendor stage + PHP-FPM runtime)
-- `docker/nginx.conf` — serves the app at `/tg/`, pretty and `?r=` routes
+- `docker/nginx.conf` — serves the app at `/`, with path-based and legacy `?r=` routes
 - `docker/php.ini` — container PHP defaults
 - `docker/supervisord.conf` — web container process manager
 - `docker/entrypoint.sh` — runtime bootstrap; worker waits for Telegram credentials
@@ -375,13 +381,13 @@ docker compose -f deploy/casaos-compose.yml pull
 docker compose -f deploy/casaos-compose.yml up -d
 ```
 
-3. Open `http://<casaos-ip>:8035/tg/`, log in with the owner password, and complete `/setup`
+3. Open `http://<casaos-ip>:8035/`, log in with the owner password, and complete `/setup`
    (skipped automatically when `API_ID`/`API_HASH`/`BOT_TOKEN` were provided as
    environment variables; then only `ADMIN_IDS`/targets remain, settable via **Setup**).
 4. Confirm the worker is online:
 
 ```bash
-curl -fsS 'http://<casaos-ip>:8035/tg/index.php?r=%2Fhealth'
+curl -fsS 'http://<casaos-ip>:8035/health'
 docker logs --tail=120 tg-uploader-worker
 ```
 
@@ -421,7 +427,7 @@ Docker notes:
 
 Then verify:
 
-1. Web login at `https://tg.example.com/tg/` (or `http://<casaos-ip>:8035/tg/`).
+1. Web login at `https://tg.example.com/` (or `http://<casaos-ip>:8035/`).
 2. `/setup` saves config and **Restart worker** brings the worker back.
 3. Telegram login `/telegram` registers a pending user; owner approves it at `/users`.
 4. User `/channels` refresh shows bot-admin channels as `ready`.
@@ -491,7 +497,8 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `src/Util.php` | JSON/HTML escaping, URL validation, SSRF guard, async download, async process runner |
 | `src/Web/App.php` | Owner/user auth, `/setup`, `/telegram`, `/channels`, `/profile`, `/users`, dashboard, internal web API, `/api/v1`, chunked uploads, restart-worker action |
 | `assets/app.js` | Dashboard polling, chunked upload client, URL form, channel picker, cancel/retry |
-| `assets/app.css` | Dashboard styling |
+| `assets/app.css` | Dashboard styling, shared dark/light theme variables, responsive tables |
+| `assets/theme.js` | Applies the saved light/dark theme before first paint and wires the nav toggle |
 | `bin/setup.php` | CLI fallback that creates runtime directories, `.env`, `SECRETS.txt`; `/setup` is preferred |
 | `bin/check.php` | Environment/database/session/daemon health check |
 | `bin/daemon.php` | MadelineProto bot daemon entrypoint (systemd target) |
@@ -501,7 +508,8 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `bin/hash-password.php` | Generates and optionally writes `WEB_PASSWORD_HASH` |
 | `deploy/tgapp.service` | systemd unit template (`Restart=always`) |
 | `deploy/casaos-compose.yml` | CasaOS `web` + `worker` stack using the prebuilt GHCR image |
-| `deploy/nginx-tg.conf` | Optional nginx pretty-route snippet and internal-dir denials |
+| `deploy/nginx-tg.conf` | Optional nginx pretty-route snippet and internal-dir denials for a `/tg` subpath |
+| `deploy/nginx-root.conf` | Optional nginx pretty-route snippet and internal-dir denials for a domain-root install |
 | `.github/workflows/docker-image.yml` | Multi-arch GHCR build/push (`linux/amd64`, `linux/arm64`) |
 | `docs/API.md` | Full HTTP API reference and curl examples |
 | `.env.example` | Canonical config template |
@@ -510,7 +518,7 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 
 | Variable | Default / note |
 | --- | --- |
-| `APP_URL` | `https://tg.example.com/tg`; controls base path and cookie path |
+| `APP_URL` | `https://tg.example.com`; controls base path and cookie path (set a `/tg` suffix for a subpath install) |
 | `TGAPP_RUNTIME` | `/home/tgapp/.tgapp`; must be the same for web and CLI |
 | `USER_SESSION_DIR` | `/home/tgapp/.tgapp/user-sessions`; per-user Telegram sessions created by `/telegram` |
 | `MAX_FILE_BYTES` | `2147483648` (2 GB); keep at/below the MTProto bot ceiling |
@@ -530,7 +538,7 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `ALLOW_TELEGRAM_SIGNUP` | `true`; enables `/telegram` registration. New users are still `pending` until the owner approves them at `/users` |
 | `API_ID` / `API_HASH` / `BOT_TOKEN` | Telegram credentials; may be supplied as Docker/Compose/CasaOS environment variables (empty by default) instead of `.env` — non-empty env values take precedence, sync into `.env` at container startup, and when all three are set the initial Setup wizard is skipped |
 | `WEB_PASSWORD` | optional plaintext login password; convenient as a Docker/Compose variable (and the setup wizard) and takes precedence over `WEB_PASSWORD_HASH` |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional Google sign-in (`google/auth` OAuth2); both set or both empty — empty disables Google entirely (login button, link UI and `/google` 503). Redirect URI: `APP_URL/index.php?r=%2Fgoogle%2Fcallback`. Web-only in CasaOS/Docker, synced into `.env` by `bin/setup.php` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional Google sign-in (`google/auth` OAuth2); both set or both empty — empty disables Google entirely (login button, link UI and `/google` 503). Redirect URI: `APP_URL/google/callback`. Web-only in CasaOS/Docker, synced into `.env` by `bin/setup.php` |
 | `WEB_PASSWORD_HASH` | generated hash used when `WEB_PASSWORD` is empty |
 | `ALLOWED_LOCAL_ROOTS` | `/home/tgapp`; local/watch/CLI paths must resolve inside this |
 | `YTDLP_BIN` | pip-installed yt-dlp (`pip install "yt-dlp[default,curl-cffi]"`), not the distro package; in Docker it is `/usr/local/bin/yt-dlp` (venv `/opt/yt-dlp`) |
@@ -594,7 +602,7 @@ wizard step 5; both or neither, empty = off) enable `google/auth` OAuth2: an `ac
 user links Google from Profile (`/profile`), then `/google` signs them in by
 Google `sub` (`users.google_sub`, unique) — same account/status/channels, migration-safe via the
 export above (`google_sub`/`google_email` ride along; a sub owned by another local user is
-dropped on import). Redirect URI is `APP_URL/index.php?r=%2Fgoogle%2Fcallback` (state stored in
+dropped on import). Redirect URI is `APP_URL/google/callback` (state stored in
 session, verified in callback). Unconfigured ⇒ no login button/link UI and `/google` renders the
 login page with 503. No refresh tokens are stored; identity comes from the userinfo `sub`/`email`
 right after the code exchange. The owner password login is unaffected.
@@ -662,22 +670,24 @@ are the most reliable for private channels; the web panel resolves and displays 
 
 ## 10. HTTP API and web routes
 
-Base pattern:
+Base pattern (root install; add a `/tg` prefix if `APP_URL` includes it):
 
 ```text
-https://tg.example.com/tg/index.php?r=<url-encoded-route>
+https://tg.example.com/<route>
 ```
 
 Examples:
 
 ```text
-/tg/index.php?r=%2Flogin
-/tg/index.php?r=%2Fsetup
-/tg/index.php?r=%2Ftelegram
-/tg/index.php?r=%2Fchannels
-/tg/index.php?r=%2Fapi%2Fv1%2Fhealth
-/tg/index.php?r=%2Fapi%2Fv1%2Fjobs%2F42
+https://tg.example.com/login
+https://tg.example.com/setup
+https://tg.example.com/telegram
+https://tg.example.com/channels
+https://tg.example.com/api/v1/health
+https://tg.example.com/api/v1/jobs/42
 ```
+
+The legacy `https://tg.example.com/index.php?r=%2Flogin` form is still accepted.
 
 Web pages:
 
@@ -691,6 +701,13 @@ Web pages:
 | `GET/POST` | `/channels` | User’s admin channels + refresh; owner is redirected to `/setup` |
 | `GET/POST` | `/profile` | Telegram user’s profile, Google link/unlink, and self-service account deletion (purges user, channels, jobs, uploads, session files); owner goes to dashboard; pending/suspended keep their session here only to delete |
 | `GET/POST` | `/users` | Owner user approval/suspend/delete |
+
+All panel pages (`/`, `/setup`, `/channels`, `/profile`, `/users`) render the same sticky top
+navigation (`App::renderSiteNav()`): brand/logo, the section links for the current role (owner:
+Dashboard/Users/Setup; Telegram user: Dashboard/My channels/Profile; pending/suspended: Profile
+only), the current section highlighted with `aria-current="page"`, and Log out. The dashboard
+also shows the daemon + current-user pills there. Auth pages (`/login`, `/telegram`) stay
+standalone.
 
 ### `/api/v1` (Bearer token, owner scope)
 
@@ -755,8 +772,9 @@ Keep these when rebuilding or refactoring:
   `BotApiFileId` path produced `MEDIA_INVALID`. `UploadService::sendTelegramFileId()` decodes
   the Bot API file ID and sends `messages.sendMedia` with `inputDocument`. The re-sent media is
   a document, not a video.
-- **No front-controller rewrite.** The app uses `?r=%2F...` routes so it works with the
-  existing nginx. All generated links use `rawurlencode()`.
+- **Path-based routes.** Generated links use the path form (`/profile`, `/api/v1/jobs`) from
+  `APP_URL`; legacy `?r=%2F...` URLs remain accepted. The Docker nginx and
+  `deploy/nginx-*.conf` snippets rewrite clean paths to the front controller.
 - **1 MiB browser chunks.** Designed for nginx's default body limit. Keep
   `WEB_CHUNK_SIZE <= client_max_body_size`; 413 means the body limit is too small.
 - **Password hash writer uses `preg_replace_callback`.** bcrypt hashes contain `$`, which
@@ -795,8 +813,8 @@ Keep these when rebuilding or refactoring:
   succeeded; check the partial-failure message first.
 - **The daemon heartbeat** is written every queue tick (2s). The panel/check considers it
   stale after 15s and recovers stale jobs after 300s.
-- **The web session cookie path** is `APP_URL`'s path (`/tg`). Changing `APP_URL` changes the
-  cookie path and generated links.
+- **The web session cookie path** is `APP_URL`'s path (`/` at the domain root, `/tg` for a
+  subpath install). Changing `APP_URL` changes the cookie path and generated links.
 - **Setup is owner-only and writes `.env`.** `/setup` edits the runtime file; `index.php`/`App`
   calls `Config::resetInstance()` so changes apply on the next request without an FPM restart.
   The worker still needs a restart for path/config changes, hence the restart button.
@@ -840,13 +858,23 @@ Keep these when rebuilding or refactoring:
   `command_message_id` in `source_meta`) is deleted after a successful upload. Errors stay
   in the web panel/logs. Internal reports go only to positive (user) report-peer IDs.
 - **CSP-safe UI only.** Do not add inline `style="..."` or inline scripts; use classes in
-  `assets/app.css` and handlers in `assets/app.js`, otherwise the app CSP blocks them.
+  `assets/app.css` and handlers in `assets/app.js` / `assets/theme.js`, otherwise the app
+  CSP blocks them.
+- **Sticky nav + responsive tables.** Every panel page uses `App::renderSiteNav()`, which
+  includes the light/dark theme toggle (choice stored in `localStorage["tgapp-theme"]`; the
+  dark palette stays the default). The global `table { min-width: 860px }` exists for the
+  wide dashboard jobs table; narrow pages
+  (Profile, My channels) override it via `.setup-card table { min-width: 0 }` and stack with
+  `.stack-table` at ≤620px, so they never show a horizontal scrollbar on mobile. The dashboard
+  jobs table itself becomes a card grid at ≤860px (ID, status, target and action on top; file
+  below; progress as `PROGRESS [bar] 42%`; result as `RESULT: …`); `renderJobs()` in `app.js`
+  supplies the `job-*` classes/labels — keep them if you change the columns.
 
 ## 12. Troubleshooting matrix
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| Panel shows the parent site's page | nginx does not rewrite `/tg/<path>` | Use `?r=...` links or install `deploy/nginx-tg.conf` |
+| Panel shows the parent site's page for `/login` or `/tg/login` | nginx does not rewrite the path-based routes | Install `deploy/nginx-root.conf` (root) or `deploy/nginx-tg.conf` (subpath) and match `APP_URL` |
 | Browser upload 413 | chunk > nginx `client_max_body_size` | Lower `WEB_CHUNK_SIZE` to `524288` or raise nginx limit |
 | Login always fails | wrong `WEB_PASSWORD_HASH`, cookie path, or FPM cannot write session dir | Reset with `php bin/hash-password.php 'new-password' --write`; check `APP_URL` and `web-sessions` permissions |
 | Login rate-limited | 8 failed attempts per IP in 15 min | Wait, or clear `login_attempts` for your IP |
@@ -915,8 +943,8 @@ tail -f /home/tgapp/.tgapp/logs/web.log
 
 # health
 php bin/check.php
-curl -fsS 'https://tg.example.com/tg/index.php?r=%2Fhealth'
-curl -fsS 'http://<casaos-ip>:8035/tg/index.php?r=%2Fhealth'
+curl -fsS 'https://tg.example.com/health'
+curl -fsS 'http://<casaos-ip>:8035/health'
 ```
 
 Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
@@ -928,7 +956,7 @@ Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
 - [ ] `SECRETS.txt` is deleted after the password/token is stored in a password manager.
 - [ ] `ALLOW_PRIVATE_URLS=false` unless the host is fully trusted.
 - [ ] `ALLOWED_LOCAL_ROOTS` is as narrow as practical.
-- [ ] nginx denies `/tg/bin/`, `/tg/src/`, `/tg/bot/`, `/tg/vendor/`, `/tg/deploy/`, `/tg/docs/`.
+- [ ] nginx denies `/bin/`, `/src/`, `/bot/`, `/vendor/`, `/deploy/`, `/docs/`, `/docker/` (or the same paths under `/tg/`).
 - [ ] Only one daemon/worker uses the bot token and MadelineProto session.
 - [ ] `ADMIN_IDS` contains only Telegram user IDs (no channel IDs, no duplicates).
 - [ ] `WEB_PASSWORD` is strong and not the generated default; rotate if leaked.
@@ -950,7 +978,7 @@ Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
 - [ ] `systemctl is-active tgapp` or `systemctl --user is-active tgapp` returns `active`.
 - [ ] `/health` returns `ok: true` and a fresh daemon heartbeat.
 - [ ] `/api/v1/health` works with the Bearer token.
-- [ ] Web login works at `https://tg.example.com/tg/` (or CasaOS port 8035).
+- [ ] Web login works at `https://tg.example.com/` (or CasaOS port 8035).
 - [ ] `/setup` saves config; **Restart worker** brings the worker back online.
 - [ ] Telegram `/telegram` login registers a pending user; owner approves at `/users`.
 - [ ] `/users` export downloads JSON; importing it into a fresh install preserves statuses/channels and an imported `active` user can sign in without re-approval (CLI: `bin/export-users.php` / `bin/import-users.php`).

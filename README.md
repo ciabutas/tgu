@@ -50,7 +50,8 @@ the extras that enable TLS impersonation (helps with YouTube bot checks):
 pip install "yt-dlp[default,curl-cffi]"
 ```
 
-The current host deployment is nginx + PHP 8.3 on <https://tg.example.com/tg/>. In Docker,
+The current host deployment is nginx + PHP 8.3; examples below use the domain root, but a
+`/tg` subpath is also supported. In Docker,
 yt-dlp is installed the same way in a venv (`/opt/yt-dlp`, pinned by `YTDLP_VERSION`).
 
 `API_ID`/`API_HASH` identify the application (not a phone account). The daemon still
@@ -102,7 +103,8 @@ file). Set
 `DEFAULT_TARGET` if you do not want to choose a target per job. Set `TARGET_CHANNELS` to the
 channels that should appear in the web picker (private channels use their numeric `-100...`
 IDs; titles are resolved automatically). Set `APP_URL` to the public URL when running behind
-a reverse proxy, for example `https://tg.example.com/tg`.
+a reverse proxy, for example `https://tg.example.com` (or `https://tg.example.com/tg` for a
+subpath deployment).
 
 Apply the settings and check the containers:
 
@@ -113,7 +115,7 @@ docker compose exec -u www-data web php bin/check.php
 # or: make restart && make check
 ```
 
-Open <http://SERVER-IP:8080/tg/> (or the CasaOS port) and complete the **Setup** page in the
+Open <http://SERVER-IP:8080/> (or the CasaOS port) and complete the **Setup** page in the
 web UI. It asks for `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`, and optional targets, then
 saves them to `.env` for you. The worker waits until the credentials are present, then starts
 the MadelineProto daemon automatically (no manual restart needed). If `API_ID`, `API_HASH`
@@ -188,7 +190,8 @@ Then open the app in CasaOS and press Start (or install it again with the same
 compose file). The data stays in `/DATA/AppData/tg-uploader/data`. To check what
 the container runs, compare `docker inspect -f '{{.Image}}' tg-uploader-worker`
 with the digest shown at the end of the GitHub Actions run.
-4. Open `http://<casaos-ip>:8035/tg/` and sign in (use the password you set, or the generated one
+
+4. Open `http://<casaos-ip>:8035/` and sign in (use the password you set, or the generated one
    from `/DATA/AppData/tg-uploader/data/SECRETS.txt`).
 5. Unless `API_ID`, `API_HASH` and `BOT_TOKEN` were all filled in as
    environment variables in step 2 (then Telegram is already configured and
@@ -203,6 +206,12 @@ with the digest shown at the end of the GitHub Actions run.
    nav anytime (it shows the env-provided values).
 6. Click **Save setup** (when using the wizard). The worker picks up the
    credentials automatically; the daemon should go online within ~10 seconds.
+
+> Updating from an older image that served the app at `/tg/`? Edit
+> `/DATA/AppData/tg-uploader/data/.env` and change
+> `APP_URL=http://localhost:8080/tg` to `APP_URL=http://localhost:8080` (or your
+> real root URL), then restart. Without that change the app would still generate
+> `/tg/...` links while the new container serves assets from `/`.
 
 Other people can click **sign in with Telegram** on the login page (unless
 `ALLOW_TELEGRAM_SIGNUP=false`). They complete the normal Telegram phone/code/2FA flow; new
@@ -279,11 +288,11 @@ Restart the containers. Local CLI jobs can also use files under `/watch`.
 
 ### Docker behind the existing nginx
 
-Keep the existing TLS-terminating nginx and proxy the `/tg/` prefix to the web container.
-The proxy must preserve the `/tg/` path:
+The container serves the app at the domain root. For a root deployment, keep the existing
+TLS-terminating nginx and proxy `/` to the web container:
 
 ```nginx
-location /tg/ {
+location / {
     proxy_pass http://127.0.0.1:8080;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -292,8 +301,25 @@ location /tg/ {
 }
 ```
 
-Set `APP_URL=https://tg.example.com/tg` in `data/.env`, restart, then use
-<https://tg.example.com/tg/>. The container's own nginx also accepts direct access on port `8080`.
+Set `APP_URL=https://tg.example.com` in `data/.env`, restart, then use
+<https://tg.example.com/>. The container's own nginx also accepts direct access on port `8080`.
+
+To keep the existing `/tg/` subpath instead, proxy `/tg/` to the container and strip that
+prefix with the trailing slash in `proxy_pass`. Set `APP_URL=https://tg.example.com/tg` so
+generated links still include `/tg`:
+
+```nginx
+location /tg/ {
+    proxy_pass http://127.0.0.1:8080/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 20m;
+}
+```
+
+The container's generated links follow `APP_URL`; the trailing slash in `proxy_pass` maps
+`/tg/assets/...` to `/assets/...` and keeps static files working.
 
 ### Docker migration from the host install
 
@@ -347,7 +373,7 @@ cat /home/tgapp/.tgapp/SECRETS.txt
 
 To use a plain password instead of the generated hash, set `WEB_PASSWORD` in
 `/home/tgapp/.tgapp/.env` or in the process environment. When both are set,
-`WEB_PASSWORD` wins. Open <https://tg.example.com/tg/> and sign in. Change the hash-based
+`WEB_PASSWORD` wins. Open <https://tg.example.com/> and sign in. Change the hash-based
 password at any time with:
 
 ```bash
@@ -367,7 +393,7 @@ Important values:
 | --- | --- |
 | `API_ID`, `API_HASH` | MTProto application credentials from my.telegram.org; may be supplied as Docker/Compose/CasaOS environment variables (empty by default) — non-empty values take precedence over `data/.env`, are synced into it at startup, and skip the initial Setup wizard when all three credentials are present |
 | `BOT_TOKEN` | Bot token from BotFather; same environment-variable handling as `API_ID`/`API_HASH` |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional Google sign-in via `google/auth` OAuth2. Both must be set (Docker/Compose/CasaOS env or `.env`/Setup wizard) or neither; empty disables Google entirely — no Google button or linking UI is shown. Register the redirect URI `APP_URL/index.php?r=%2Fgoogle%2Fcallback` in Google Cloud Console |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional Google sign-in via `google/auth` OAuth2. Both must be set (Docker/Compose/CasaOS env or `.env`/Setup wizard) or neither; empty disables Google entirely — no Google button or linking UI is shown. Register the redirect URI `APP_URL/google/callback` in Google Cloud Console |
 | `ADMIN_IDS` | Comma-separated Telegram numeric user IDs allowed to use the bot |
 | `DEFAULT_TARGET` | Fallback target(s), e.g. `@channel` or `-1001234567890`; comma-separate several |
 | `TARGET_CHANNELS` | Channels shown in the web picker; IDs or `@usernames`, comma-separated |
@@ -453,31 +479,30 @@ shown in `.env.example`.
 
 ## Web routes
 
-On the current host nginx, `/tg/<path>` is not rewritten to the front controller, so the app
-uses a self-contained route parameter and works with that server unchanged. The Docker nginx
-config also supports pretty `/tg/login` and `/tg/api/v1/...` routes. Both forms work in Docker:
+The app generates path-based URLs from `APP_URL`: at the domain root they look like `/login`
+and `/api/v1/jobs`; under a `/tg` subpath they look like `/tg/login` and `/tg/api/v1/jobs`.
+The bundled Docker nginx already rewrites these paths to the front controller.
 
-- Panel: <https://tg.example.com/tg/>
-- Login: `https://tg.example.com/tg/index.php?r=%2Flogin`
-- Internal API: `https://tg.example.com/tg/index.php?r=%2Fapi%2Fstats`
+- Panel: <https://tg.example.com/>
+- Login: `https://tg.example.com/login`
+- Internal API: `https://tg.example.com/api/stats`
+- External API root: `https://tg.example.com/api/v1`
 
-All links and AJAX requests in the panel are generated this way. The external API uses:
-
-```text
-https://tg.example.com/tg/index.php?r=%2Fapi%2Fv1
-```
-
-If you want pretty paths like `/tg/login` and `/tg/api/v1/jobs`, add a named-location rewrite
-from [`deploy/nginx-tg.conf`](deploy/nginx-tg.conf) to the site config and reload nginx. This is
-optional; the query-string routes continue to work.
+For a host nginx install, include the snippet matching your layout and reload nginx:
 
 ```bash
+# Domain root (APP_URL=https://tg.example.com)
+sudo cp deploy/nginx-root.conf /etc/nginx/snippets/tgapp.conf
+
+# Existing /tg subpath (APP_URL=https://tg.example.com/tg)
 sudo cp deploy/nginx-tg.conf /etc/nginx/snippets/tgapp.conf
-# Include it inside the server { ... } block for tg.example.com:
-#   include /etc/nginx/snippets/tgapp.conf;
-sudo nginx -t
-sudo systemctl reload nginx
+
+sudo nginx -t && sudo systemctl reload nginx
 ```
+
+Both snippets keep the old `/index.php?r=...` form working, but the panel and AJAX requests now
+use the clean paths. If `APP_URL` has a path (`/tg`), the generated links include it; if it has
+no path, the links stay at the domain root.
 
 ## Bot usage
 
@@ -515,9 +540,9 @@ See [`docs/API.md`](docs/API.md) for the endpoint reference and curl examples. I
 
 ```bash
 TOKEN=$(awk '/^API token:/ {print $3}' /home/tgapp/.tgapp/SECRETS.txt)
-BASE='https://tg.example.com/tg/index.php'
+BASE='https://tg.example.com/api/v1'
 
-curl -H "Authorization: Bearer $TOKEN" "$BASE?r=%2Fapi%2Fv1%2Fhealth"
+curl -H "Authorization: Bearer $TOKEN" "$BASE/health"
 ```
 
 Use `POST /api/v1/jobs` to queue a URL, or the chunked upload endpoints to send a local file
@@ -588,9 +613,11 @@ systemd restarts it. A simple restart policy is already configured.
 
 ## Troubleshooting
 
-**The panel shows the parent site's PHP page for `/tg/login`.**
-The nginx install has no front-controller rewrite for `/tg/*`. Use the generated
-`/tg/index.php?r=...` links, or apply [`deploy/nginx-tg.conf`](deploy/nginx-tg.conf).
+**The panel shows the parent site's PHP page for `/login` or `/tg/login`.**
+The nginx install has no front-controller rewrite for the path-based routes. Apply
+[`deploy/nginx-root.conf`](deploy/nginx-root.conf) for a root install or
+[`deploy/nginx-tg.conf`](deploy/nginx-tg.conf) for a `/tg` subpath, and make sure `APP_URL`
+matches that public path.
 
 **Browser upload returns 413.**
 `WEB_CHUNK_SIZE` must be no larger than the web server's body limit. With nginx's default
@@ -620,8 +647,8 @@ Set `TGAPP_PORT=8081` (or another free port) in the Compose environment and run
 `docker compose up -d`.
 
 **Docker: the public panel still shows the old host app.**
-Make sure the host nginx proxies the `/tg/` prefix to `http://127.0.0.1:8080` and preserves the
-path, then set `APP_URL=https://tg.example.com/tg` in `data/.env` and restart.
+Make sure the host nginx proxies the container (`/` for a root install, or `/tg/` for a subpath)
+and preserves the path, then set `APP_URL` to the same public URL in `data/.env` and restart.
 
 **A job fails with "Cannot resolve target".**
 Add the bot to the channel/group as an administrator with post permission, then set the

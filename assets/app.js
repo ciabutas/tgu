@@ -35,7 +35,7 @@
     toast._timer = setTimeout(() => { el.hidden = true; }, isError ? 6000 : 3500);
   };
 
-  const endpoint = (path) => `${base}/index.php?r=${encodeURIComponent(path)}`;
+  const endpoint = (path) => `${base}${path}`;
 
   async function api(path, options = {}) {
     const opts = Object.assign({ credentials: 'same-origin' }, options);
@@ -97,6 +97,7 @@
     tbody.textContent = '';
     if (!jobs || jobs.length === 0) {
       const tr = document.createElement('tr');
+      tr.className = 'jobs-empty';
       const td = document.createElement('td');
       td.colSpan = 7;
       td.className = 'muted';
@@ -110,10 +111,12 @@
       const tr = document.createElement('tr');
 
       const idTd = document.createElement('td');
+      idTd.className = 'job-id';
       idTd.textContent = `#${job.id}`;
       tr.appendChild(idTd);
 
       const statusTd = document.createElement('td');
+      statusTd.className = 'job-status';
       const badge = document.createElement('span');
       badge.className = statusClass(job.status);
       badge.textContent = job.status;
@@ -121,7 +124,7 @@
       tr.appendChild(statusTd);
 
       const fileTd = document.createElement('td');
-      fileTd.className = 'file-cell';
+      fileTd.className = 'file-cell job-file';
       const name = document.createElement('div');
       name.textContent = job.file_name || job.source_type;
       fileTd.appendChild(name);
@@ -134,10 +137,14 @@
       tr.appendChild(fileTd);
 
       const targetTd = document.createElement('td');
+      targetTd.className = 'job-target';
+      targetTd.dataset.label = 'Target';
       targetTd.textContent = targetLabel(job.target || defaultTarget) || '—';
       tr.appendChild(targetTd);
 
       const progTd = document.createElement('td');
+      progTd.className = 'job-progress';
+      progTd.dataset.label = 'Progress';
       const bar = document.createElement('div');
       bar.className = 'mini-progress';
       const fill = document.createElement('div');
@@ -151,7 +158,7 @@
       tr.appendChild(progTd);
 
       const resultTd = document.createElement('td');
-      resultTd.className = 'result-cell';
+      resultTd.className = 'result-cell job-result';
       if (job.file_id) {
         const code = document.createElement('code');
         code.textContent = String(job.file_id).slice(0, 26) + '…';
@@ -187,10 +194,11 @@
         note.title = job.note;
         resultTd.appendChild(note);
       }
+      if (resultTd.textContent.trim() !== '') resultTd.dataset.label = 'Result';
       tr.appendChild(resultTd);
 
       const actionsTd = document.createElement('td');
-      actionsTd.className = 'actions';
+      actionsTd.className = 'actions job-actions';
       if (['queued', 'starting', 'downloading', 'probing', 'uploading'].includes(job.status)) {
         const btn = document.createElement('button');
         btn.type = 'button';

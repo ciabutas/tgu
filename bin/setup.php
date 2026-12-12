@@ -19,7 +19,7 @@ date_default_timezone_set('UTC');
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 $runtime = rtrim((string) (getenv('TGAPP_RUNTIME') ?: \TgApp\Config::homeDir() . '/.tgapp'), '/');
-$appUrl = rtrim((string) (getenv('APP_URL') ?: 'http://localhost:8080/tg'), '/');
+$appUrl = rtrim((string) (getenv('APP_URL') ?: 'http://localhost:8080'), '/');
 $ytdlpBin = (string) (getenv('YTDLP_BIN') ?: '/usr/bin/yt-dlp');
 $ffmpegBin = (string) (getenv('FFMPEG_BIN') ?: '/usr/bin/ffmpeg');
 $ffprobeBin = (string) (getenv('FFPROBE_BIN') ?: '/usr/bin/ffprobe');
@@ -106,7 +106,7 @@ BOT_TOKEN={$inlineBotToken}
 # Optional Google sign-in: Telegram users can link a Google account and sign
 # in with it. Both values are required; leave both empty to disable Google
 # login entirely (no Google button is shown). Redirect URI to register in
-# Google Cloud Console: APP_URL/index.php?r=%2Fgoogle%2Fcallback
+# Google Cloud Console: APP_URL/google/callback
 GOOGLE_CLIENT_ID={$inlineGoogleClientId}
 GOOGLE_CLIENT_SECRET={$inlineGoogleClientSecret}
 

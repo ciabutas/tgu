@@ -41,9 +41,9 @@ final class App
 
         $rawPath = (string) (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
 
-        // The site's nginx config does not rewrite /tg/<route> to this front controller.
-        // Use a self-contained route parameter so every URL works without server changes:
-        //   /tg/index.php?r=%2Flogin  and  /tg/index.php?r=%2Fapi%2Fjobs
+        // Pretty URLs (/profile, /api/v1/health) are the primary form. The
+        // bundled Docker nginx and deploy/nginx-*.conf snippets rewrite them
+        // to /index.php?r=...; older query-string URLs remain supported.
         $routeParam = $_GET['r'] ?? null;
         if (is_string($routeParam) && $routeParam !== '') {
             $parts = parse_url($routeParam);
@@ -54,10 +54,8 @@ final class App
             }
         }
 
-        // Also support /tg/index.php/login style PATH_INFO when nginx forwards it.
-        if (str_starts_with($rawPath, '/index.php')) {
-            $rawPath = substr($rawPath, strlen('/index.php')) ?: '/';
-        }
+        // Support /index.php/login style PATH_INFO when nginx forwards it.
+        // This is applied after stripping a subpath below.
 
         $base = $this->config->basePath;
         if ($base !== '/' && ($rawPath === $base || $rawPath === $base . '/index.php')) {
@@ -67,6 +65,9 @@ final class App
         $path = $rawPath;
         if ($base !== '/' && str_starts_with($path, $base)) {
             $path = substr($path, strlen($base));
+        }
+        if (str_starts_with($path, '/index.php')) {
+            $path = substr($path, strlen('/index.php')) ?: '/';
         }
         $path = '/' . ltrim($path, '/');
         $path = rtrim($path, '/') ?: '/';
@@ -1000,9 +1001,9 @@ final class App
     {
         $base = $this->config->basePath === '/' ? '' : $this->config->basePath;
         if ($route === '/' || $route === '') {
-            return ($base !== '' ? $base : '') . '/';
+            return $base . '/';
         }
-        return ($base !== '' ? $base : '') . '/index.php?r=' . rawurlencode($route);
+        return $base . '/' . ltrim($route, '/');
     }
 
     private function requestedBy(): string
@@ -1400,14 +1401,108 @@ final class App
         $this->renderSetup([], [], 200, true);
     }
 
+    /**
+     * Shared, sticky top navigation rendered by every panel page so the menu
+     * is always visible in the same place. The current section gets an
+     * "active" class + aria-current. Owner and Telegram-user menus differ.
+     *
+     * @param string $active Route path of the current page (e.g. "/users").
+     * @param bool $dashboardChrome Also show the daemon pill and current user
+     *                              pill (only the dashboard polls the daemon).
+     */
+    private function renderSiteNav(string $active, bool $dashboardChrome = false): string
+    {
+        $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
+        $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
+        $authed = $this->isAuthed();
+        $owner = $authed && $this->isOwner();
+        // A pending/suspended Telegram user keeps their session only on
+        // /profile (to unlink Google or delete the account). Treat them as
+        // signed in so the nav still shows Profile + Log out, but not pages
+        // their status blocks.
+        $pendingUser = !$authed ? $this->sessionTelegramUser() : null;
+        $signedIn = $authed || $pendingUser !== null;
+
+        $items = [];
+        if ($authed) {
+            $items[] = ['/', 'Dashboard'];
+            if ($owner) {
+                $items[] = ['/users', 'Users'];
+                if ($this->setupAccessAllowed()) {
+                    $items[] = ['/setup', 'Setup'];
+                }
+            } else {
+                $items[] = ['/channels', 'My channels'];
+                $items[] = ['/profile', 'Profile'];
+            }
+        } elseif ($pendingUser !== null) {
+            $items[] = ['/profile', 'Profile'];
+        } else {
+            // First-run / signed-out setup: only that page is reachable.
+            $items[] = ['/setup', 'Setup'];
+        }
+
+        $links = '';
+        foreach ($items as [$route, $label]) {
+            $href = htmlspecialchars($this->url($route), ENT_QUOTES);
+            $isActive = $route === $active;
+            $links .= '<a class="nav-link' . ($isActive ? ' active' : '') . '" href="' . $href . '"'
+                . ($isActive ? ' aria-current="page"' : '') . '>' . Util::e($label) . '</a>';
+        }
+
+        $right = '';
+        if ($dashboardChrome) {
+            $right .= '<span id="daemonStatus" class="pill pill-muted">checking daemon…</span>';
+            if ($owner) {
+                $who = 'Owner';
+            } else {
+                $user = $this->currentUser();
+                $who = Util::e(trim((string) ($user['first_name'] ?? '') . ' ' . (string) ($user['last_name'] ?? '')) ?: 'Telegram user');
+            }
+            $right .= '<span class="pill pill-muted">' . $who . '</span>';
+        }
+        $right .= '<button type="button" class="ghost btn-sm theme-toggle" data-theme-toggle'
+            . ' aria-label="Switch to light mode" title="Switch to light mode">'
+            . '<svg class="theme-icon" data-theme-icon="sun" viewBox="0 0 24 24" fill="none"'
+            . ' stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+            . '<circle cx="12" cy="12" r="4"></circle>'
+            . '<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>'
+            . '</svg>'
+            . '<svg class="theme-icon" data-theme-icon="moon" viewBox="0 0 24 24" fill="none"'
+            . ' stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>'
+            . '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>'
+            . '</svg>'
+            . '<span data-theme-label>Light</span></button>';
+        if ($signedIn) {
+            $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
+            $right .= '<form method="post" action="' . $logoutUrl . '" class="nav-logout">'
+                . '<input type="hidden" name="_csrf" value="' . $csrf . '">'
+                . '<button type="submit" class="ghost btn-sm">Log out</button></form>';
+        }
+
+        $brandHref = htmlspecialchars($this->url($authed ? '/' : ($pendingUser !== null ? '/profile' : '/setup')), ENT_QUOTES);
+        $brand = '<a class="nav-brand" href="' . $brandHref . '">'
+            . '<img src="' . $base . '/assets/favicon.svg" alt="" width="22" height="22">'
+            . '<span>TG Uploader</span></a>';
+
+        return <<<HTML
+<header class="site-nav">
+  <div class="site-nav-inner">
+    {$brand}
+    <nav class="nav-links" aria-label="Main">{$links}</nav>
+    <div class="nav-right">{$right}</div>
+  </div>
+</header>
+HTML;
+    }
+
     private function renderSetup(array $errors = [], array $values = [], int $status = 200, bool $saved = false, bool $restartRequested = false, ?string $notice = null): void
     {
         http_response_code($status);
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $setupUrl = htmlspecialchars($this->url('/setup'), ENT_QUOTES);
-        $dashboardUrl = htmlspecialchars($this->url('/'), ENT_QUOTES);
-        $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
+        $siteNav = $this->renderSiteNav('/setup');
         $env = $this->readEnvMap();
 
         // Prefer the effective (already loaded) value when the .env file
@@ -1529,10 +1624,6 @@ HTML;
       <input type="hidden" name="action" value="restart_worker">
       <button type="submit" class="ghost">Restart worker</button>
     </form>
-    <form method="post" action="{$logoutUrl}">
-      <input type="hidden" name="_csrf" value="{$csrf}">
-      <button type="submit" class="ghost">Log out</button>
-    </form>
 HTML;
         }
 
@@ -1544,10 +1635,12 @@ HTML;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Setup</title>
+<script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
-<body class="login-page">
+<body>
+{$siteNav}
 <main class="login-card setup-card">
   <div class="setup-head">
     <div>
@@ -1606,7 +1699,6 @@ HTML;
 
     <div class="row">
       <button type="submit">Save setup</button>
-      <a class="button ghost" href="{$dashboardUrl}">Open dashboard</a>
     </div>
   </form>
 
@@ -1781,11 +1873,11 @@ HTML;
 
     /**
      * Absolute OAuth redirect URI registered in Google Cloud Console.
-     * Uses the ?r= route form so it works with and without pretty URLs.
+     * Path-based, matching the panel's normal pretty URLs.
      */
     private function googleRedirectUri(): string
     {
-        return rtrim($this->config->appUrl, '/') . '/index.php?r=%2Fgoogle%2Fcallback';
+        return rtrim($this->config->appUrl, '/') . '/google/callback';
     }
 
     private function googleOAuth2(string $state = ''): OAuth2
@@ -2013,6 +2105,7 @@ HTML;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Telegram sign-in</title>
+<script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
@@ -2102,8 +2195,7 @@ HTML;
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $url = htmlspecialchars($this->url('/channels'), ENT_QUOTES);
-        $dash = htmlspecialchars($this->url('/'), ENT_QUOTES);
-        $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
+        $siteNav = $this->renderSiteNav('/channels');
         $channels = $this->users->listChannels((int) $user['id']);
         $bot = $this->botApi->getMe();
         $botName = $bot !== null ? '@' . (string) ($bot['username'] ?? 'bot') : 'the bot';
@@ -2123,7 +2215,6 @@ HTML;
         $errorHtml = $error ? '<p class="error">' . Util::e($error) . '</p>' : '';
         $noticeHtml = $notice ? '<p class="notice">' . Util::e($notice) . '</p>' : '';
         $profileUrl = htmlspecialchars($this->url('/profile'), ENT_QUOTES);
-        $profileHint = '<p class="muted">Google linking and account settings live on your <a href="' . $profileUrl . '">Profile</a> page.</p>';
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -2132,17 +2223,18 @@ HTML;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Channels</title>
+<script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
-<body class="login-page">
+<body>
+{$siteNav}
 <main class="login-card setup-card setup-wide">
   <div class="setup-head">
     <div>
       <h1>Your channels</h1>
       <p class="muted">Channels where you are a Telegram admin. Add {$botName} as an admin to a channel, then refresh.</p>
     </div>
-    <a class="button ghost" href="{$dash}">Dashboard</a>
   </div>
   {$noticeHtml}{$errorHtml}
   <form method="post" action="{$url}">
@@ -2152,18 +2244,11 @@ HTML;
       <button type="submit">Refresh channels</button>
     </div>
   </form>
-  {$profileHint}
   <div class="table-wrap mt-16">
-    <table>
+    <table class="channels-table stack-table">
       <thead><tr><th>Channel</th><th>ID</th><th>Status</th></tr></thead>
       <tbody>{$rows}</tbody>
     </table>
-  </div>
-  <div class="setup-actions">
-    <form method="post" action="{$logoutUrl}">
-      <input type="hidden" name="_csrf" value="{$csrf}">
-      <button type="submit" class="ghost">Log out</button>
-    </form>
   </div>
 </main>
 </body>
@@ -2295,9 +2380,8 @@ HTML;
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $url = htmlspecialchars($this->url('/profile'), ENT_QUOTES);
-        $dash = htmlspecialchars($this->url('/'), ENT_QUOTES);
+        $siteNav = $this->renderSiteNav('/profile');
         $channelsUrl = htmlspecialchars($this->url('/channels'), ENT_QUOTES);
-        $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
 
         $name = Util::e(trim((string) ($user['first_name'] ?? '') . ' ' . (string) ($user['last_name'] ?? '')) ?: 'Telegram user');
         $username = Util::e((string) ($user['username'] ?? '') ?: '—');
@@ -2316,7 +2400,7 @@ HTML;
         // configured GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET.
         $googleHtml = '';
         if ($this->config->googleConfigured()) {
-            $googleLinkUrl = htmlspecialchars($this->url('/google') . '&mode=link', ENT_QUOTES);
+            $googleLinkUrl = htmlspecialchars($this->url('/google') . '?mode=link', ENT_QUOTES);
             $redirectUri = Util::e($this->googleRedirectUri());
             if ((string) ($user['google_sub'] ?? '') !== '') {
                 $linkedEmail = Util::e((string) ($user['google_email'] ?? '') ?: 'Google account');
@@ -2351,23 +2435,24 @@ HTML;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Profile</title>
+<script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
-<body class="login-page">
+<body>
+{$siteNav}
 <main class="login-card setup-card setup-wide">
   <div class="setup-head">
     <div>
       <h1>Profile</h1>
       <p class="muted">Your Telegram account on this panel.</p>
     </div>
-    <a class="button ghost" href="{$dash}">Dashboard</a>
   </div>
   {$noticeHtml}{$errorHtml}
   <section class="panel">
     <h2>{$name}</h2>
     <div class="table-wrap">
-      <table>
+      <table class="profile-table stack-table">
         <tbody>
           <tr><td class="muted">Username</td><td>{$username}</td></tr>
           <tr><td class="muted">Phone</td><td>{$phone}</td></tr>
@@ -2378,7 +2463,6 @@ HTML;
         </tbody>
       </table>
     </div>
-    <p class="muted">Manage the channels you can upload to on the <a href="{$channelsUrl}">My channels</a> page.</p>
   </section>
   {$googleHtml}
   <section class="panel danger-zone">
@@ -2393,12 +2477,6 @@ HTML;
       <button type="submit" name="action" value="delete_account" class="danger">Delete my account permanently</button>
     </form>
   </section>
-  <div class="setup-actions">
-    <form method="post" action="{$logoutUrl}">
-      <input type="hidden" name="_csrf" value="{$csrf}">
-      <button type="submit" class="ghost">Log out</button>
-    </form>
-  </div>
 </main>
 </body>
 </html>
@@ -2502,7 +2580,7 @@ HTML;
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $url = htmlspecialchars($this->url('/users'), ENT_QUOTES);
-        $dash = htmlspecialchars($this->url('/'), ENT_QUOTES);
+        $siteNav = $this->renderSiteNav('/users');
         $rows = '';
         foreach ($this->users->list() as $u) {
             $id = (int) $u['id'];
@@ -2539,17 +2617,18 @@ HTML;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Users</title>
+<script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
-<body class="login-page">
+<body>
+{$siteNav}
 <main class="login-card setup-card setup-wide-xl">
   <div class="setup-head">
     <div>
       <h1>User management</h1>
       <p class="muted">Telegram sign-in is {$signup}. New users are suspended until approved.</p>
     </div>
-    <a class="button ghost" href="{$dash}">Dashboard</a>
   </div>
   {$noticeHtml}{$errorHtml}
   <section class="panel">
@@ -2622,6 +2701,7 @@ HTML;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Login</title>
+<script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
@@ -2651,20 +2731,11 @@ HTML;
     {
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
-        $logoutUrl = htmlspecialchars($this->url('/logout'), ENT_QUOTES);
-        $setupUrl = htmlspecialchars($this->url('/setup'), ENT_QUOTES);
-        $usersUrl = htmlspecialchars($this->url('/users'), ENT_QUOTES);
-        $channelsUrl = htmlspecialchars($this->url('/channels'), ENT_QUOTES);
-        $profileUrl = htmlspecialchars($this->url('/profile'), ENT_QUOTES);
         $isOwner = $this->isOwner();
+        $siteNav = $this->renderSiteNav('/', true);
         $defaultTarget = htmlspecialchars($isOwner ? $this->config->defaultTarget : '', ENT_QUOTES);
         $maxBytes = $this->config->maxFileBytes;
         $chunkSize = $this->config->chunkSize;
-        $user = $this->currentUser();
-        $who = $isOwner ? 'Owner' : Util::e(trim((string) ($user['first_name'] ?? '') . ' ' . (string) ($user['last_name'] ?? '')) ?: 'Telegram user');
-        $nav = $isOwner
-            ? '<a class="button ghost" href="' . $setupUrl . '">Setup</a><a class="button ghost" href="' . $usersUrl . '">Users</a>'
-            : '<a class="button ghost" href="' . $channelsUrl . '">My channels</a><a class="button ghost" href="' . $profileUrl . '">Profile</a>';
         $targetHint = $isOwner
             ? 'This list shows the channels where the bot is an admin. Select one or more. Leave all unselected to use the configured default target.'
             : 'This list shows your approved channels where the bot is an admin. Select one or more.';
@@ -2681,6 +2752,7 @@ HTML;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader</title>
+<script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
@@ -2690,21 +2762,7 @@ HTML;
  data-default-target="{$defaultTarget}"
  data-max-file-bytes="{$maxBytes}"
  data-chunk-size="{$chunkSize}">
-<header class="topbar">
-  <div>
-    <h1>TG Uploader</h1>
-    <p class="muted">MadelineProto · MTProto · up to 2 GB per file</p>
-  </div>
-  <div class="topbar-right">
-    <span id="daemonStatus" class="pill pill-muted">checking daemon…</span>
-    <span class="pill pill-muted">{$who}</span>
-    {$nav}
-    <form method="post" action="{$logoutUrl}">
-      <input type="hidden" name="_csrf" value="{$csrf}">
-      <button type="submit" class="ghost">Log out</button>
-    </form>
-  </div>
-</header>
+{$siteNav}
 
 <main>
   <section class="cards" id="stats">
@@ -2794,12 +2852,12 @@ HTML;
       <button type="button" class="ghost" id="refreshBtn">Refresh</button>
     </div>
     <div class="table-wrap">
-      <table>
+      <table class="jobs-table">
         <thead>
           <tr><th>#</th><th>Status</th><th>File</th><th>Target</th><th>Progress</th><th>Result</th><th></th></tr>
         </thead>
         <tbody id="jobsBody">
-          <tr><td colspan="7" class="muted">Loading…</td></tr>
+          <tr class="jobs-empty"><td colspan="7" class="muted">Loading…</td></tr>
         </tbody>
       </table>
     </div>

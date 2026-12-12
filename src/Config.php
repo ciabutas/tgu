@@ -108,8 +108,8 @@ final class Config
             self::ensureDir($dir);
         }
 
-        $appUrl = rtrim(self::stringEnv('APP_URL', 'http://localhost:8080/tg'), '/');
-        $basePath = (string) (parse_url($appUrl, PHP_URL_PATH) ?: '/tg');
+        $appUrl = rtrim(self::stringEnv('APP_URL', 'http://localhost:8080'), '/');
+        $basePath = (string) (parse_url($appUrl, PHP_URL_PATH) ?: '/');
         if ($basePath === '' || $basePath[0] !== '/') {
             $basePath = '/' . $basePath;
         }
