@@ -157,11 +157,19 @@
         open.textContent = 'Open channel ↗';
         actions.appendChild(open);
       }
-      const browse = document.createElement('button');
-      browse.type = 'button';
-      browse.className = 'ghost tiny';
+      // A real link so it can be shared, bookmarked or opened in a new
+      // tab (the page reads ?channel=... and opens this channel's modal).
+      const browse = document.createElement('a');
+      browse.className = 'button ghost tiny';
+      browse.href = `${endpoint('/channels')}?channel=${encodeURIComponent(String(channel.peer_id))}`;
       browse.textContent = 'Browse posts';
-      browse.addEventListener('click', () => selectSource(channel, false));
+      browse.addEventListener('click', (event) => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+          return;
+        }
+        event.preventDefault();
+        selectSource(channel, false);
+      });
       actions.appendChild(browse);
       row.appendChild(actions);
 
@@ -430,6 +438,31 @@
     startPoll();
   }
 
+  function setUrlChannel(peer) {
+    const url = new URL(location.href);
+    if (peer) {
+      url.searchParams.set('channel', String(peer));
+    } else {
+      url.searchParams.delete('channel');
+    }
+    const next = url.pathname + url.search + url.hash;
+    const now = location.pathname + location.search + location.hash;
+    if (next !== now) {
+      history.pushState({ channel: peer ? String(peer) : null }, '', next);
+    }
+  }
+
+  function channelFromUrl() {
+    let peer = null;
+    try {
+      peer = new URLSearchParams(location.search).get('channel');
+    } catch {
+      return null;
+    }
+    if (!peer) return null;
+    return channels.find((c) => String(c.peer_id) === String(peer)) || null;
+  }
+
   function openModal() {
     const modal = $('repostModal');
     if (!modal || !modal.hidden) return;
@@ -442,6 +475,7 @@
     if (!modal || modal.hidden) return;
     modal.hidden = true;
     document.body.style.overflow = '';
+    setUrlChannel(null);
   }
 
   async function selectSource(channel, force, openAfter = true) {
@@ -459,7 +493,10 @@
     renderTargets();
     renderPosts([]);
     updateSubmit();
-    if (openAfter) openModal();
+    if (openAfter) {
+      openModal();
+      setUrlChannel(channel.peer_id);
+    }
     try {
       await requestBrowse(force);
     } catch (e) {
@@ -473,6 +510,8 @@
       const data = await api('/api/repost/channels');
       channels = data.channels || [];
       renderChannels();
+      const initial = channelFromUrl();
+      if (initial) selectSource(initial, false, true);
     } catch (e) {
       toast(e.message, true);
     }
@@ -490,6 +529,19 @@
     }
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeModal();
+    });
+    window.addEventListener('popstate', () => {
+      const channel = channelFromUrl();
+      if (channel) {
+        if (!source || String(source.peer_id) !== String(channel.peer_id)) {
+          selectSource(channel, false, true);
+        }
+        openModal();
+      } else {
+        const modal = $('repostModal');
+        if (modal) modal.hidden = true;
+        document.body.style.overflow = '';
+      }
     });
     if ($('repostTargets')) {
       $('repostTargets').addEventListener('change', () => {

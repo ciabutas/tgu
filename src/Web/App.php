@@ -124,6 +124,11 @@ final class App
             }
 
             if ($path === '/channels') {
+                if ($this->isOwner()) {
+                    $this->requireOwnerPage();
+                    $this->renderRepost();
+                    return;
+                }
                 if (!$this->isAuthed()) {
                     header('Location: ' . $this->url('/login'), true, 303);
                     exit;
@@ -147,9 +152,13 @@ final class App
             }
 
             if ($path === '/repost') {
-                $this->requireOwnerPage();
-                $this->renderRepost();
-                return;
+                // Old URL: the page is now called Channels. Keep shared
+                // links (?channel=...) working.
+                $query = $_GET;
+                unset($query['r']);
+                $qs = http_build_query($query);
+                header('Location: ' . $this->url('/channels') . ($qs !== '' ? '?' . $qs : ''), true, 303);
+                exit;
             }
 
             if ($path === '/login') {
@@ -861,7 +870,7 @@ final class App
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $bot = $this->botApi->getMe();
         $botName = $bot !== null ? '@' . (string) ($bot['username'] ?? 'bot') : 'the bot';
-        $siteNav = $this->renderSiteNav('/repost');
+        $siteNav = $this->renderSiteNav('/channels');
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -869,7 +878,7 @@ final class App
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TG Uploader · Repost</title>
+<title>TG Uploader · Channels</title>
 <script src="{$base}/assets/theme.js"></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
@@ -879,12 +888,12 @@ final class App
 <main class="login-card setup-card setup-wide repost-page">
   <div class="setup-head">
     <div>
-      <h1>Repost media</h1>
+      <h1>Channels</h1>
       <p class="muted">Pick a channel {$botName} can see and press <strong>Browse posts</strong> — a window opens with the channel list on the left and its recent media posts on the right. Tick posts and destination channels, then re-post. Files are copied inside Telegram by their stored file_id — nothing is downloaded or re-uploaded, so it is instant even for large files.</p>
     </div>
   </div>
 
-  <h2>Channels</h2>
+  <h2>Bot channels</h2>
   <div id="repostChannels" class="repost-channels">
     <p class="muted">Loading channels…</p>
   </div>
@@ -2032,7 +2041,7 @@ HTML;
         if ($authed) {
             $items[] = ['/', 'Dashboard'];
             if ($owner) {
-                $items[] = ['/repost', 'Repost'];
+                $items[] = ['/channels', 'Channels'];
                 $items[] = ['/users', 'Users'];
                 if ($this->setupAccessAllowed()) {
                     $items[] = ['/setup', 'Setup'];
