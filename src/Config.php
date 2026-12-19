@@ -84,6 +84,17 @@ final class Config
         return $this->splitLarge ? PHP_INT_MAX : $this->maxFileBytes;
     }
 
+    /**
+     * Largest file part set that one Telegram upload can send. Telegram allows
+     * at most 4000 parts of 512 KiB for a non-Premium account (2000 MiB), and
+     * MadelineProto always uploads in 512 KiB parts. Keep a small margin so a
+     * keyframe cut cannot push a split part over the limit.
+     */
+    public function maxUploadBytes(): int
+    {
+        return min($this->maxFileBytes, 3950 * 512 * 1024);
+    }
+
     public static function load(?string $runtimeDir = null): self
     {
         $runtimeDir ??= self::stringEnv('TGAPP_RUNTIME', self::homeDir() . '/.tgapp');

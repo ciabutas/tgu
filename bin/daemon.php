@@ -27,7 +27,10 @@ try {
     $config = Config::instance();
     $config->requireTelegram();
     ini_set('error_log', $config->logDir . '/daemon.log');
-    chdir($config->appPath());
+    // PrimeModule copies its Python helpers into the current directory while
+    // building an auth key. The app directory is read-only in Docker, so use
+    // the writable log directory instead.
+    chdir($config->logDir);
 
     $sessionDir = dirname($config->sessionPath);
     if (!is_dir($sessionDir) && !@mkdir($sessionDir, 0700, true) && !is_dir($sessionDir)) {

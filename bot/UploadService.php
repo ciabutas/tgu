@@ -349,8 +349,9 @@ final class UploadService
         if ($size <= 0) {
             throw new \RuntimeException('Source file is empty');
         }
-        if ($size > $this->config->maxFileBytes && !$this->config->splitLarge) {
-            throw new \RuntimeException('File exceeds the configured maximum of ' . Util::formatBytes($this->config->maxFileBytes));
+        $uploadLimit = $this->config->maxUploadBytes();
+        if ($size > $uploadLimit && !$this->config->splitLarge) {
+            throw new \RuntimeException('File exceeds the Telegram upload limit of ' . Util::formatBytes($uploadLimit));
         }
 
         $this->queue->update($id, [
@@ -452,10 +453,10 @@ final class UploadService
             $note ??= 'Sent as document: ' . ($probe['reason'] ?? 'incompatible video');
         }
 
-        if ($size > $this->config->maxFileBytes
+        if ($size > $uploadLimit
             && (!$this->config->splitLarge || $kind !== 'video' || !$this->probe->ffmpegAvailable())) {
             $hint = $kind === 'video' ? '' : '; automatic splitting applies to videos only';
-            throw new \RuntimeException('File exceeds the configured maximum of ' . Util::formatBytes($this->config->maxFileBytes) . $hint);
+            throw new \RuntimeException('File exceeds the Telegram upload limit of ' . Util::formatBytes($uploadLimit) . $hint);
         }
 
         $thumb = null;
@@ -467,7 +468,7 @@ final class UploadService
         }
 
         $parts = [];
-        if ($size > $this->config->maxFileBytes) {
+        if ($size > $uploadLimit) {
             $this->queue->update($id, [
                 'status' => 'probing',
                 'progress' => 0,
@@ -484,6 +485,7 @@ final class UploadService
                         'note' => "Splitting large video into uploadable parts ({$done}/{$totalParts})",
                     ]);
                 },
+                $uploadLimit,
             );
             $partCount = count($cutParts);
             $baseCaption = trim((string) ($job['caption'] ?? ''));

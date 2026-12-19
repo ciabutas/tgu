@@ -54,7 +54,7 @@ final class VideoSplitter
         int $maxBytes = 0,
         int $depth = 0,
     ): array {
-        $maxBytes = $maxBytes > 0 ? $maxBytes : $this->config->maxFileBytes;
+        $maxBytes = $maxBytes > 0 ? $maxBytes : $this->config->maxUploadBytes();
         $size = (int) filesize($path);
         if ($size <= 0) {
             throw new \RuntimeException('Cannot split an empty video');
