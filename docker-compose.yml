@@ -1,0 +1,63 @@
+name: tg-uploader
+
+x-tgapp: &tgapp
+  build:
+    context: .
+    args:
+      YTDLP_VERSION: ${YTDLP_VERSION:-2026.12.06}
+  image: tg-uploader:local
+  environment:
+    TGAPP_RUNTIME: /data
+    # Optional plaintext web login password. Pass it through the shell/UI instead
+    # of committing it. When set, it takes precedence over WEB_PASSWORD_HASH.
+    WEB_PASSWORD: ${WEB_PASSWORD:-}
+    # Optional Telegram credentials. Leave empty (the default) to enter them
+    # later in the web Setup wizard, which saves them to data/.env. When all
+    # three are set, they are synced into data/.env at startup and the
+    # initial Setup wizard can be skipped. Non-empty values take precedence
+    # over data/.env; do not commit real values.
+    API_ID: ${API_ID:-}
+    API_HASH: ${API_HASH:-}
+    BOT_TOKEN: ${BOT_TOKEN:-}
+    # Optional Google sign-in (google/auth OAuth2). Both must be set or
+    # neither; empty by default disables Google login/linking entirely.
+    # Register APP_URL/google/callback as the redirect URI
+    # in Google Cloud Console. Synced into data/.env at startup.
+    GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+    # Leave empty to use the owner of ./data. Set these only to override it.
+    PUID: ${PUID:-}
+    PGID: ${PGID:-}
+  volumes:
+    - ./data:/data
+    # Optional read-only media folder for watch/local jobs:
+    # - /path/to/media:/watch:ro
+  init: true
+  restart: unless-stopped
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+
+services:
+  web:
+    <<: *tgapp
+    command: ["web"]
+    ports:
+      - "${TGAPP_PORT:-8080}:80"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS 'http://127.0.0.1/health' >/dev/null
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  worker:
+    <<: *tgapp
+    command: ["worker"]
+    depends_on:
+      web:
+        condition: service_healthy
+    stop_grace_period: 30s

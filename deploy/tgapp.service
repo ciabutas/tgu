@@ -1,0 +1,30 @@
+[Unit]
+Description=TG Uploader Telegram bot and upload worker
+Documentation=https://tg.example.com/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgapp
+Group=tgapp
+WorkingDirectory=/opt/tg-uploader
+Environment=TGAPP_RUNTIME=/home/tgapp/.tgapp
+ExecStart=/usr/bin/php /opt/tg-uploader/bin/daemon.php
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/tgapp/.tgapp
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tgapp
+
+[Install]
+WantedBy=multi-user.target

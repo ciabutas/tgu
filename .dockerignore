@@ -1,0 +1,44 @@
+# Version control / local build context
+.git
+.gitignore
+.gitattributes
+.dockerignore
+Dockerfile
+docker-compose.yml
+Makefile
+
+# Runtime state and secrets
+data
+.env
+.env.*
+!.env.example
+SECRETS.txt
+*.sqlite
+*.sqlite-*
+*.log
+MadelineProto.log
+watch-state.json
+sessions
+chunks
+downloads
+tmp
+web-sessions
+
+# Dependencies are installed in the vendor build stage
+vendor
+
+# Not needed in the runtime image
+README.md
+project_state.md
+LICENSE
+deploy
+docs
+
+# Editor / OS files
+.idea
+.vscode
+.DS_Store
+Thumbs.db
+*.part
+*.tmp
+*.swp
