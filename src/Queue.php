@@ -293,9 +293,17 @@ final class Queue
         return 'failed';
     }
 
-    public function cancel(int $id): bool
+    public function cancel(int $id, bool $force = false): bool
     {
         $now = time();
+        if ($force) {
+            $stmt = $this->pdo()->prepare(
+                "UPDATE jobs SET status = 'canceled', error = 'Canceled by user (forced)', heartbeat_at = NULL,
+                 finished_at = ?, updated_at = ? WHERE id = ? AND status != 'canceled'"
+            );
+            $stmt->execute([$now, $now, $id]);
+            return $stmt->rowCount() > 0;
+        }
         $stmt = $this->pdo()->prepare(
             "UPDATE jobs SET status = 'canceled', error = 'Canceled by user', heartbeat_at = NULL,
              finished_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done','failed','canceled')"
@@ -314,6 +322,63 @@ final class Queue
         );
         $stmt->execute([$now, $now, $id]);
         return $stmt->rowCount() > 0;
+    }
+
+    public function delete(int $id): bool
+    {
+        $stmt = $this->pdo()->prepare("DELETE FROM jobs WHERE id = ?");
+        $stmt->execute([$id]);
+        if ($stmt->rowCount() > 0) {
+            $this->pdo()->prepare('DELETE FROM download_requests WHERE job_id = ?')->execute([$id]);
+            return true;
+        }
+        return false;
+    }
+
+    /** @return int number of deleted rows */
+    public function deleteMany(?string $status = null, ?int $userId = null, bool $onlyTerminal = true): int
+    {
+        $where = [];
+        $args = [];
+        if ($userId !== null) {
+            $where[] = 'user_id = ?';
+            $args[] = $userId;
+        }
+        if ($status !== null && $status !== '') {
+            $where[] = 'status = ?';
+            $args[] = $status;
+        } elseif ($onlyTerminal) {
+            $where[] = "status IN ('done','failed','canceled')";
+        }
+        $sql = 'SELECT id FROM jobs' . ($where === [] ? '' : ' WHERE ' . implode(' AND ', $where));
+        $stmt = $this->pdo()->prepare($sql);
+        $stmt->execute($args);
+        $ids = array_map(static fn($r) => (int)$r['id'], $stmt->fetchAll());
+        if ($ids === []) return 0;
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $del = $this->pdo()->prepare("DELETE FROM jobs WHERE id IN ($placeholders)");
+        $del->execute($ids);
+        $dr = $this->pdo()->prepare("DELETE FROM download_requests WHERE job_id IN ($placeholders)");
+        $dr->execute($ids);
+        return count($ids);
+    }
+
+    public function count(?string $status = null, ?int $userId = null): int
+    {
+        $where = [];
+        $args = [];
+        if ($status !== null && $status !== '') {
+            $where[] = 'status = ?';
+            $args[] = $status;
+        }
+        if ($userId !== null) {
+            $where[] = 'user_id = ?';
+            $args[] = $userId;
+        }
+        $sql = 'SELECT COUNT(*) FROM jobs' . ($where === [] ? '' : ' WHERE ' . implode(' AND ', $where));
+        $stmt = $this->pdo()->prepare($sql);
+        $stmt->execute($args);
+        return (int) $stmt->fetchColumn();
     }
 
     public function recoverStale(int $olderThanSeconds = 300): int
@@ -847,22 +912,43 @@ final class Queue
         return $row === false ? null : $row;
     }
 
+    /** @return list<array<string,mixed>> */
+    public function listRepostBrowses(): array
+    {
+        $rows = $this->pdo()->query('SELECT * FROM repost_browses ORDER BY title COLLATE NOCASE')->fetchAll();
+        return is_array($rows) ? $rows : [];
+    }
+
     /**
      * Queue (or re-queue) a browse of one channel. A browse already in
      * flight is left alone; a ready/failed snapshot is refreshed.
      *
      * @return array<string,mixed>
      */
-    public function requestRepostBrowse(string $peerId, string $title = '', ?string $username = null): array
-    {
+    public function requestRepostBrowse(
+        string $peerId,
+        string $title = '',
+        ?string $username = null,
+        bool $preservePosts = false,
+        string $mode = 'replace'
+    ): array {
         $now = time();
         $existing = $this->getRepostBrowse($peerId);
         if ($existing !== null && (string) $existing['status'] === 'fetching') {
             return $existing;
         }
+        // A bulk duplicate scan keeps the last snapshot in place until the
+        // worker replaces it, so previously found groups stay visible while
+        // the other channels are still refreshing.
+        $postsJson = $preservePosts && $existing !== null
+            ? (string) ($existing['posts_json'] ?? '[]')
+            : '[]';
+        $hasMore = $preservePosts && $existing !== null
+            ? (int) ($existing['has_more'] ?? 1)
+            : 1;
         $stmt = $this->pdo()->prepare(
             'INSERT INTO repost_browses (peer_id, title, username, status, posts_json, error, created_at, updated_at, mode, next_before_id, has_more)
-             VALUES (:peer_id, :title, :username, :status, :posts_json, NULL, :created_at, :updated_at, :mode, NULL, 1)
+             VALUES (:peer_id, :title, :username, :status, :posts_json, NULL, :created_at, :updated_at, :mode, NULL, :has_more)
              ON CONFLICT(peer_id) DO UPDATE SET
                 title = excluded.title,
                 username = excluded.username,
@@ -872,17 +958,18 @@ final class Queue
                 updated_at = excluded.updated_at,
                 mode = excluded.mode,
                 next_before_id = NULL,
-                has_more = 1'
+                has_more = excluded.has_more'
         );
         $stmt->execute([
             ':peer_id' => $peerId,
             ':title' => $title,
             ':username' => $username,
             ':status' => 'queued',
-            ':posts_json' => '[]',
+            ':posts_json' => $postsJson,
             ':created_at' => $now,
             ':updated_at' => $now,
-            ':mode' => 'replace',
+            ':mode' => $mode,
+            ':has_more' => $hasMore,
         ]);
         return $this->getRepostBrowse($peerId) ?? [];
     }
@@ -950,17 +1037,31 @@ final class Queue
     }
 
     /**
-     * Store a finished browse. In append mode the new (older) posts
-     * are merged after the already-loaded ones, de-duplicated by
-     * message_id, and the scan cursor/has_more advance; a fresh
-     * browse replaces the snapshot.
+     * Store a finished browse. In append/full-scan mode the new (older)
+     * posts are merged after the already-loaded ones, de-duplicated by
+     * message_id, and the scan cursor/has_more advance. A full scan keeps
+     * the browse queued until the channel start is reached; a one-shot
+     * browse marks the snapshot ready.
      *
      * @param list<array<string,mixed>> $posts
      */
-    public function completeRepostBrowse(string $peerId, array $posts, int $nextBeforeId = 0, bool $hasMore = true): void
-    {
+    public function completeRepostBrowse(
+        string $peerId,
+        array $posts,
+        int $nextBeforeId = 0,
+        bool $hasMore = true,
+        bool $continue = false
+    ): void {
         $existing = $this->getRepostBrowse($peerId);
-        if ($existing !== null && (string) ($existing['mode'] ?? 'replace') === 'append') {
+        $mode = $existing !== null ? (string) ($existing['mode'] ?? 'replace') : 'replace';
+        $hasCursor = $existing !== null
+            && isset($existing['next_before_id'])
+            && (int) $existing['next_before_id'] > 0;
+        // Merge only for continuation pages (append/load-more or a full scan
+        // after its first page). A fresh full scan starts from the top with
+        // no cursor and must replace the old snapshot so deleted posts do
+        // not survive forever.
+        if ($existing !== null && in_array($mode, ['append', 'full'], true) && ($mode === 'append' || $hasCursor)) {
             $loaded = json_decode((string) ($existing['posts_json'] ?? '[]'), true);
             $merged = [];
             $seen = [];
@@ -980,11 +1081,13 @@ final class Queue
             $posts = $merged;
         }
         $stmt = $this->pdo()->prepare(
-            "UPDATE repost_browses SET status = 'ready', posts_json = ?, error = NULL, mode = 'replace',
+            "UPDATE repost_browses SET status = ?, posts_json = ?, error = NULL, mode = ?,
              next_before_id = ?, has_more = ?, updated_at = ? WHERE peer_id = ?"
         );
         $stmt->execute([
+            $continue ? 'queued' : 'ready',
             json_encode(array_values($posts), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
+            $continue ? 'full' : 'replace',
             $nextBeforeId > 0 ? $nextBeforeId : null,
             $hasMore ? 1 : 0,
             time(),
@@ -994,11 +1097,12 @@ final class Queue
 
     public function failRepostBrowse(string $peerId, string $error): void
     {
-        // A failed append must not wipe the posts already loaded:
-        // keep the snapshot ready (with the error noted) so the user
-        // can simply retry Load more.
+        // A failed append/full scan must not wipe the posts already loaded:
+        // keep the snapshot ready (with the error noted) so the user can
+        // retry Load more or run another full scan.
         $existing = $this->getRepostBrowse($peerId);
-        if ($existing !== null && (string) ($existing['mode'] ?? 'replace') === 'append') {
+        $mode = $existing !== null ? (string) ($existing['mode'] ?? 'replace') : 'replace';
+        if ($existing !== null && in_array($mode, ['append', 'full'], true)) {
             $stmt = $this->pdo()->prepare(
                 "UPDATE repost_browses SET status = 'ready', mode = 'replace', error = ?, updated_at = ? WHERE peer_id = ?"
             );

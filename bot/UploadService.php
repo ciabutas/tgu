@@ -332,6 +332,7 @@ final class UploadService
                         'bytes_done' => $done,
                         'total_bytes' => $total,
                         'progress' => $percent,
+                        'heartbeat_at' => time(),
                     ]);
                 },
                 fn (): bool => $this->queue->isCanceled($id),
@@ -592,6 +593,7 @@ final class UploadService
             'total_bytes' => $total,
             'progress' => 0,
             'error' => null,
+            'heartbeat_at' => time(),
         ]);
         $deferred = new DeferredCancellation();
         $lastUi = 0.0;
@@ -610,6 +612,7 @@ final class UploadService
                 'bytes_done' => (int) round($total * max(0.0, min(100.0, $percent)) / 100),
                 'total_bytes' => $total,
                 'progress' => $percent,
+                'heartbeat_at' => time(),
             ]);
         };
         $this->api->downloadToFile($raw, $path, $callback, $deferred->getCancellation());

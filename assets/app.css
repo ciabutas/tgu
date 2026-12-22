@@ -58,13 +58,15 @@
 
 * { box-sizing: border-box; }
 
-html, body { margin: 0; padding: 0;  height: 100%;}
+html, body { margin: 0; padding: 0;}
+/* html {   height: 100%;} */
 
 body {
   background: radial-gradient(circle at top left, var(--body-glow) 0, var(--bg) 46rem);
   color: var(--text);
   font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  /*min-height: 100vh;*/
+  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 a { color: var(--accent); }
@@ -225,6 +227,8 @@ select[multiple][hidden] { display: none; }
 select[multiple] option { border-radius: 4px; padding: 0.3rem 0.4rem; }
 select[multiple] option:checked { background: var(--accent); color: #fff; }
 
+
+.repost-modal-left select[multiple] { min-height: auto; }
 button, .button {
   background: var(--accent);
   border: 0;
@@ -358,6 +362,10 @@ td small { display: block; }
   overflow: hidden;
 }
 .repost-post-open { text-decoration: none; white-space: nowrap; }
+@media (max-width: 600px) {
+  .repost-post-main { grid-column: 1 / -1; }
+  .repost-modal-main .setup-head { align-items: flex-start; flex-direction: column; gap: 0.4rem; }
+}
 .kind-pill {
   background: var(--bg3);
   border: 1px solid var(--border);
@@ -397,6 +405,8 @@ td small { display: block; }
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
   display: flex;
   flex-direction: column;
+  height: calc(100vh - 2rem);
+  height: calc(100dvh - 2rem);
   max-height: calc(100vh - 2rem);
   max-height: calc(100dvh - 2rem);
   overflow: hidden;
@@ -417,31 +427,73 @@ td small { display: block; }
   padding-top: 0.8rem;
 }
 .repost-modal-body {
-  align-items: start;
+  align-items: stretch;
   display: grid;
   flex: 1;
   gap: 1.25rem;
   grid-template-columns: 280px minmax(0, 1fr);
   margin-top: 0.75rem;
   min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
   padding-right: 0.25rem;
 }
-.repost-modal-left { display: flex; flex-direction: column; min-width: 0; }
+.repost-modal-left {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+}
 .repost-modal-left h3 { margin: 0.1rem 0 0.45rem; }
-/* Destination <select multiple>: JS sets size to the option count so
-   the element exactly fits its content and shows no inner scrollbar. */
-.repost-targets-select { height: auto; min-height: 0; }
+.repost-targets-select {
+  flex: 1 1 0;
+  height: 0;
+  max-height: none;
+  min-height: 8rem;
+}
 .repost-targets-hint { font-size: 0.8rem; margin: 0.35rem 0 0; }
+.repost-keep { background: var(--bg2); margin-top: auto; padding: 0.5rem 0 0.1rem; position: sticky; bottom: 0; }
 .repost-keep input[type="checkbox"] { accent-color: var(--accent); margin: 0; padding: 0; width: auto; }
 .repost-head-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .repost-load-more { display: block; margin: 0.75rem auto 0.25rem; }
 .repost-load-more[hidden] { display: none; }
-.repost-modal-main { min-width: 0; }
+.repost-modal-main { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 0.15rem; }
+
+/* Duplicate-file scan: grouped copies reuse the post row styling. */
+.duplicates-toolbar { align-items: center; display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.7rem; }
+.duplicates-channels { display: grid; gap: 0.35rem; }
+.duplicates-channel {
+  align-items: baseline;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.45rem;
+  padding: 0.4rem 0.5rem;
+}
+.duplicates-channel-title { flex: 1 1 100%; font-weight: 600; overflow-wrap: anywhere; }
+.duplicates-channel-meta { color: var(--muted); font-size: 0.78rem; overflow-wrap: anywhere; }
+.duplicates-groups { display: grid; gap: 0.8rem; }
+.duplicate-group { border: 1px solid var(--border); border-radius: 10px; padding: 0.7rem; }
+.duplicate-group-head { align-items: baseline; display: flex; flex-wrap: wrap; gap: 0.25rem 0.5rem; margin-bottom: 0.5rem; }
+.duplicate-group-name { font-weight: 700; overflow-wrap: anywhere; }
+.duplicate-group-meta { color: var(--muted); font-size: 0.8rem; overflow-wrap: anywhere; }
+.duplicate-group-id { color: var(--purple); font-size: 0.72rem; }
+.duplicate-occurrences { display: grid; gap: 0.35rem; }
+.duplicate-post { cursor: default; grid-template-columns: auto auto minmax(0, 1fr); }
+.duplicate-post.has-thumb { grid-template-columns: 64px auto auto minmax(0, 1fr); }
+.duplicate-post .repost-post-name { overflow: visible; white-space: normal; }
+.duplicate-post .repost-caption { -webkit-line-clamp: 2; }
+@media (max-width: 860px) {
+  .duplicates-body { grid-template-columns: 1fr; }
+  .duplicates-channels { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+}
 .repost-modal-main h3 { margin: 0.1rem 0; }
 @media (max-width: 860px) {
-  .repost-modal-body { grid-template-columns: 1fr; }
+  .repost-modal-body { grid-template-columns: 1fr; overflow-y: auto; }
+  .repost-modal-left, .repost-modal-main { overflow: visible; max-height: none; min-height: auto; }
+  .repost-targets-select { height: auto; min-height: 7rem; max-height: min(45vh, 18rem); flex: 0 0 auto; }
   .modal-card { padding: 0.85rem; }
 }
 @media (max-width: 620px) {
@@ -569,7 +621,14 @@ td small { display: block; }
 }
 .toast-error { border-left-color: var(--red); }
 
-.login-page { align-items: center; display: flex; justify-content: center; padding: 1.25rem; }
+.login-page {
+  align-items: center;
+  box-sizing: border-box;
+  display: flex;
+  justify-content: center;
+  min-height: 100dvh;
+  padding: 1.25rem;
+}
 .login-card { background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); max-width: 380px; padding: 1.4rem; width: 100%; }
 .login-card h1 { margin-bottom: 0.2rem; }
 .login-card p { margin: 0 0 0.9rem; }
@@ -601,3 +660,13 @@ a.button { text-decoration: none; }
 @media (max-width: 620px) {
   .setup-head { flex-direction: column; }
 }
+
+/* Jobs toolbar / pagination */
+.jobs-panel-head{gap:8px; align-items:center; flex-wrap:wrap;}
+.jobs-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto;}
+.jobs-toolbar select{max-width:180px;width:auto;flex:0 0 auto;}
+.jobs-toolbar button{flex:0 0 auto;}
+.jobs-pager{margin-top:10px;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;display:flex;}
+.jobs-pager-actions{display:flex;gap:8px;}
+button.danger.ghost, .button.danger.ghost { background: transparent; color: var(--red); border-color: rgba(248, 81, 73, 0.35); }
+button.danger.ghost:hover, .button.danger.ghost:hover { background: rgba(248, 81, 73, 0.08); color: var(--red); }

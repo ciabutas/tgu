@@ -35,19 +35,24 @@ final class ChannelBrowseService
     {
         $this->pruneThumbnails();
         $peerId = (string) $request['peer_id'];
-        $append = (string) ($request['mode'] ?? 'replace') === 'append';
-        $beforeId = $append && isset($request['next_before_id']) && (int) $request['next_before_id'] > 0
-            ? (int) $request['next_before_id']
-            : null;
+        $mode = (string) ($request['mode'] ?? 'replace');
+        $append = in_array($mode, ['append', 'full'], true)
+            && isset($request['next_before_id']) && (int) $request['next_before_id'] > 0;
+        $beforeId = $append ? (int) $request['next_before_id'] : null;
         try {
-            if ($append && $beforeId === null) {
-                // Nothing older left to scan (cursor already at the start).
-                $this->queue->completeRepostBrowse($peerId, [], 0, false);
-                return;
-            }
-            $result = $this->fetchPosts($peerId, $append ? $beforeId : null);
-            $this->queue->completeRepostBrowse($peerId, $result['posts'], $result['cursor'], $result['has_more']);
-            $this->log("repost browse {$peerId}" . ($append ? ' (load more)' : '') . ': ' . count($result['posts']) . ' media post(s)');
+            $result = $this->fetchPosts($peerId, $beforeId);
+            $continueFull = $mode === 'full' && $result['has_more'] && $result['cursor'] > 0;
+            $this->queue->completeRepostBrowse(
+                $peerId,
+                $result['posts'],
+                $result['cursor'],
+                $result['has_more'],
+                $continueFull
+            );
+            $this->log(
+                "repost browse {$peerId}" . ($append ? ' (load more)' : '') . ': '
+                . count($result['posts']) . ' media post(s)' . ($continueFull ? ', continuing' : '')
+            );
         } catch (\Throwable $e) {
             $this->queue->failRepostBrowse($peerId, $e->getMessage());
             $this->log("repost browse {$peerId} failed: " . $e->getMessage());

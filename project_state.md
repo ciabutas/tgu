@@ -1,6 +1,6 @@
 # Project State — TG Uploader
 
-Last updated: **2026-12-10**
+Last updated: **2026-12-20**
 
 This file is a rebuild/operations cheat sheet. It intentionally contains **no real
 credentials**. Secrets live only in:
@@ -48,7 +48,7 @@ Output:
 | Web PHP | PHP 8.3+ FPM (the host may use 8.4); same application user as the worker on the host |
 | CLI PHP | PHP 8.3+ 64-bit |
 | yt-dlp | pip `yt-dlp[default,curl-cffi]` (host: user pip `~/.local/bin/yt-dlp`; Docker: venv `/opt/yt-dlp`) |
-| Queue at last check | 34 done, 1 failed, 0 pending; daemon heartbeat fresh |
+| Queue at last check | live queue inspected during debugging (stuck reupload jobs `#346/#347` canceled; daemon restarted and healthy) |
 | Watcher | disabled (`WATCH_DIRS` empty) |
 | Targets | channels where the bot is admin; owner can set `TARGET_CHANNELS`, users refresh their own list at `/channels` |
 | Codec defaults | `AUTO_REMUX=true`, `AUTO_TRANSCODE=true` |
@@ -483,10 +483,10 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | --- | --- |
 | `index.php` | Web front controller; bootstraps config/database and runs `Web\App` |
 | `bot/Bot.php` | MadelineProto event handler, admin commands, 2-second queue cron, watcher, heartbeat, pruning |
-| `bot/UploadService.php` | Job processing: target resolution, Telegram re-send, source processing, probe/remux/transcode, upload |
+| `bot/UploadService.php` | Job processing: target resolution, Telegram re-send, source processing, probe/remux/transcode, upload; refreshes `heartbeat_at` during reupload/download progress |
 | `src/Config.php` | `.env` loading, runtime paths, validation helpers, watcher settings |
-| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v5 (v5: `users.google_sub`/`google_email`) |
-| `src/Queue.php` | Job/upload/target queue, claim transaction, retry/cancel, stats, user-scoped job shape |
+| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v8 |
+| `src/Queue.php` | Job/upload/target queue, claim transaction, retry/cancel (supports force), delete/deleteMany/count, stats, user-scoped job shape |
 | `src/Users.php` | Telegram users and `user_channels`; pending/active/suspended and ready/needs_bot states; user export/import (`exportAll`/`importAll`) |
 | `bin/export-users.php` / `bin/import-users.php` | CLI user export/import for server migrations (web equivalents on the owner `/users` page) |
 | `src/TelegramLogin.php` | Per-user phone/code/2FA login, MadelineProto session storage, admin-channel discovery |
@@ -496,8 +496,11 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `src/MediaProbe.php` | ffprobe metadata, compatibility rules, thumbnail, remux, transcode, MIME detection |
 | `src/Util.php` | JSON/HTML escaping, URL validation, SSRF guard, async download, async process runner |
 | `src/Web/App.php` | Owner/user auth, `/setup`, `/telegram`, `/channels`, `/profile`, `/users`, dashboard, internal web API, `/api/v1`, chunked uploads, restart-worker action |
-| `assets/app.js` | Dashboard polling, chunked upload client, URL form, channel picker, cancel/retry |
-| `assets/app.css` | Dashboard styling, shared dark/light theme variables, responsive tables |
+| `assets/app.js` | Dashboard polling, chunked upload client, URL form, channel picker, cancel/retry, jobs pagination/filter, force-cancel/delete/clear |
+| `assets/repost.js` | Bot-channel post browser, multi-select re-post/re-upload, and cross-channel duplicate scan modal |
+| `assets/app.css` | Dashboard styling, shared dark/light theme variables, responsive tables, jobs toolbar/pager, grouped duplicate rows |
+| `assets/logs.js` | Owner logs page fetch/refresh/filter/auto-scroll client |
+| `assets/logs.css` | Owner logs page styling (CSP-safe external stylesheet) |
 | `assets/theme.js` | Applies the saved light/dark theme before first paint and wires the nav toggle |
 | `bin/setup.php` | CLI fallback that creates runtime directories, `.env`, `SECRETS.txt`; `/setup` is preferred |
 | `bin/check.php` | Environment/database/session/daemon health check |
@@ -572,7 +575,7 @@ settings usually take effect without an FPM restart.
   when present, otherwise a friendly "File exceeds the configured maximum upload size"), so
   an oversized file never fails silently or shows a raw nginx HTML page.
 
-## 8. Database schema (v4)
+## 8. Database schema (v8)
 
 SQLite file: `/home/tgapp/.tgapp/db/queue.sqlite`
 
@@ -724,6 +727,7 @@ Web pages:
 | `GET/POST` | `/channels` | User’s admin channels + refresh; owner is redirected to `/setup` |
 | `GET/POST` | `/profile` | Telegram user’s profile, Google link/unlink, and self-service account deletion (purges user, channels, jobs, uploads, session files); owner goes to dashboard; pending/suspended stay signed in and can only use Profile (with a status banner below the nav) |
 | `GET/POST` | `/users` | Owner user approval/suspend/delete |
+| `GET` | `/logs` | Owner logs page (daemon/worker/bot/web/MadelineProto tails) |
 
 All panel pages (`/`, `/setup`, `/channels`, `/profile`, `/users`) render the same sticky top
 navigation (`App::renderSiteNav()`): brand/logo, the section links for the current role (owner:
@@ -743,7 +747,9 @@ to Profile. The dashboard also shows the daemon + current-user pills there. Auth
 | `GET` | `/api/v1/jobs` | list jobs (`limit`, `offset`, `status`) |
 | `GET` | `/api/v1/jobs/<id>` | job details |
 | `GET` | `/api/v1/jobs/<id>/wait` | long-poll up to ~55s |
-| `POST` | `/api/v1/jobs/<id>/cancel` | cancel job |
+| `POST` | `/api/v1/jobs/<id>/cancel` | cancel job (`{"force":true}` supported) |
+| `DELETE` | `/api/v1/jobs/<id>` | delete job (active requires `force`) |
+| `DELETE` | `/api/v1/jobs` | delete jobs by status/scope |
 | `GET` | `/api/v1/targets` | cached channel titles for the web picker |
 | `POST` | `/api/v1/uploads` | initialize chunked upload |
 | `PUT` | `/api/v1/uploads/<id>/<index>` | upload raw chunk |
@@ -761,11 +767,18 @@ web session API.
 | `GET` | `/api/me` | auth state + CSRF token |
 | `GET` | `/api/stats` | stats/daemon/config |
 | `GET` | `/api/targets` | cached channel titles/default target |
-| `GET` | `/api/jobs` | list jobs |
+| `GET` | `/api/jobs` | list jobs (`limit`,`offset`,`status`) with paging metadata |
 | `POST` | `/api/jobs` | queue URL job |
 | `GET` | `/api/jobs/<id>` | job details |
-| `POST` | `/api/jobs/<id>/cancel` | cancel |
+| `POST` | `/api/jobs/<id>/cancel` | cancel (`{"force":true}` supported) |
 | `POST` | `/api/jobs/<id>/retry` | retry |
+| `DELETE` | `/api/jobs/<id>` | delete job (active requires `force`) |
+| `DELETE` | `/api/jobs` | delete jobs by status/scope (clear list) |
+| `GET` | `/api/repost/channels` | owner-only bot channels visible to the shared bot |
+| `GET` | `/api/repost/duplicates` | grouped cross-channel duplicates plus per-channel scan status |
+| `POST` | `/api/repost/duplicates/scan` | queue a fresh snapshot of every bot channel for duplicate detection |
+| `GET` | `/api/logs` | owner-only log tail (`file`,`lines`,`q`) |
+| `POST` | `/api/logs/clear` | owner-only truncate selected log file |
 | `POST` | `/api/uploads` | initialize upload |
 | `PUT` | `/api/uploads/<id>/<index>` | raw chunk |
 | `POST` | `/api/uploads/<id>/complete` | complete |
@@ -790,13 +803,15 @@ worker snapshots a channel's recent media posts into schema-v7 `repost_browses` 
 `messages.getHistory`/`getFullDialogs`, so it pages raw `messages.getDialogs` for the dialog's
 `top_message` and probes backwards with `channels.getMessages`). The page lists bot-visible
 channels; **Browse posts** opens a modal whose left pane holds a native
-`<select multiple>` for destinations (JS sets `size` to the option count so there is no inner
-scrollbar) plus the keep-caption toggle, and whose right pane lists the snapshot posts. Posts are
+`<select multiple>` for destinations (height-capped to fit the screen; the list scrolls inside)
+plus the keep-caption toggle, and whose right pane lists the snapshot posts. Posts are
 multi-selectable (checkboxes, Shift+click for a range, Select all/Clear); video/GIF posts show a
 64×40 preview thumbnail the worker downloads while snapshotting (best ≤320px Telegram thumb into
 `THUMB_DIR`/`repost-thumbs/`, 0600, pruned after 24h) served owner-only at
-`GET /api/repost/thumb/{peer}/{message_id}`. The modal card is a flex column — only the body
-scrolls and the footer (summary + **Re-upload** + **Re-post**) stays pinned at the bottom.
+`GET /api/repost/thumb/{peer}/{message_id}`. The modal card uses the available screen height; on
+desktop the posts pane scrolls while the left Re-post-to/keep-caption pane stays visible, and on
+mobile the panes stack and scroll normally. The footer (summary + **Re-upload** + **Re-post**)
+stays pinned at the bottom.
 Endpoints: `GET /api/repost/channels`, `POST /api/repost/browse` (queue a snapshot),
 `GET /api/repost/browse/{peer}` (poll it), `POST /api/repost/browse/more` (load the next older
 50 posts: schema-v8 append mode keeps the loaded posts and continues below the stored
@@ -812,6 +827,18 @@ instead enqueues `source_type=reupload` jobs: the worker downloads the original 
 local pipeline (ffprobe-generated thumbnail; posts stored as documents with a `video/*` mime are
 promoted to `video` so Telegram generates a preview), then deletes the original post
 (`deleteOriginalPost()`). Use Re-upload to fix posts that have no preview image.)
+
+The **Duplicate files** button opens a second owner-only modal for a scan across **all**
+bot channels, not just the selected source. `POST /api/repost/duplicates/scan` queues a fresh
+`repost_browses` snapshot for every target (one worker browse at a time); the previous snapshot
+is kept until each refresh finishes, so old groups stay visible during the scan. `GET
+/api/repost/duplicates` reads every snapshot and groups posts by the stable Bot API
+`file_unique_id` (same file across chats/bots, unlike `file_id`). The UI shows per-channel
+status plus one card per duplicate file, with a post-like row for each copy (channel, message
+link, filename, size/date, caption and thumbnail where available). Groups are sorted by copy
+count, channel count and size; copies are sorted by channel/message id. The scan button is
+idempotent enough for repeated clicks: a channel already `fetching` is left alone, and the
+worker replaces snapshots as each queued browse completes.
 
 The dashboard **download** button (next to the Result column's `file_id`) downloads a finished
 job's file back to the browser in two steps, because Bot API `getFile` downloads cap at 20 MB
@@ -882,6 +909,18 @@ Keep these when rebuilding or refactoring:
   succeeded; check the partial-failure message first.
 - **The daemon heartbeat** is written every queue tick (2s). The panel/check considers it
   stale after 15s and recovers stale jobs after 300s.
+- **Job heartbeat during reupload/downloads.** `recoverStale()` re-queues active jobs whose
+  `heartbeat_at` is stale. Reupload/source-download progress callbacks now refresh
+  `heartbeat_at` (not just progress bytes), preventing an in-progress reupload from being marked
+  stale and re-queued while the worker is still running it. If a duplicate/stuck row remains,
+  use the dashboard force-cancel/delete actions (or cancel it in DB) and restart the daemon to
+  clear the orphan in-memory task.
+- **Jobs dashboard management.** The jobs list supports paging/filter (`offset/status`), force
+  cancel (`POST /api/jobs/<id>/cancel {"force":true}`), single-job delete, and bulk clear
+  (`DELETE /api/jobs`). Active-job delete requires force (cancel + delete).
+- **Owner logs page.** `/logs` (owner-only) tails files from `$config->logDir` via `/api/logs`.
+  Because the app CSP is `script-src 'self'; style-src 'self'`, the page uses external
+  `assets/logs.js` and `assets/logs.css` (no inline script/style).
 - **The web session cookie path** is `APP_URL`'s path (`/` at the domain root, `/tg` for a
   subpath install). Changing `APP_URL` changes the cookie path and generated links.
 - **Setup is owner-only and writes `.env`.** `/setup` edits the runtime file; `index.php`/`App`
@@ -937,8 +976,9 @@ Keep these when rebuilding or refactoring:
   (Profile, My channels) override it via `.setup-card table { min-width: 0 }` and stack with
   `.stack-table` at ≤620px, so they never show a horizontal scrollbar on mobile. The dashboard
   jobs table itself becomes a card grid at ≤860px (ID, status, target and action on top; file
-  below; progress as `PROGRESS [bar] 42%`; result as `RESULT: …`); `renderJobs()` in `app.js`
-  supplies the `job-*` classes/labels — keep them if you change the columns.
+  below; progress as `PROGRESS [bar] 42%`; result as `RESULT: …`); target names link to the
+  channel posts view (`/channels?channel=<peer_id>`). `renderJobs()` in `app.js` supplies the
+  `job-*` classes/labels — keep them if you change the columns.
 
 ## 12. Troubleshooting matrix
 

@@ -22,6 +22,12 @@
   let shiftPending = false;
   let lastCheckedIndex = null;
 
+  // Cross-channel duplicate scan state. Results are grouped by
+  // file_unique_id and rendered in a second modal, separate from the
+  // single-channel re-post modal above.
+  let duplicatePollTimer = null;
+  let duplicatePollTicks = 0;
+
   const fmtBytes = (n) => {
     n = Math.max(0, Number(n) || 0);
     if (n < 1024) return `${n} B`;
@@ -80,6 +86,18 @@
     if (uname) return `https://t.me/${uname}/${post.message_id}`;
     const peer = String(source.peer_id || '');
     if (peer.startsWith('-100')) return `https://t.me/c/${peer.slice(4)}/${post.message_id}`;
+    return null;
+  }
+
+  // A duplicate occurrence carries its own channel, so it needs its own
+  // link instead of the single-channel postLink() above.
+  function occurrenceLink(occurrence) {
+    const uname = occurrence.channel_username
+      ? String(occurrence.channel_username).replace(/^@/, '')
+      : null;
+    if (uname) return `https://t.me/${uname}/${occurrence.message_id}`;
+    const peer = String(occurrence.peer_id || '');
+    if (peer.startsWith('-100')) return `https://t.me/c/${peer.slice(4)}/${occurrence.message_id}`;
     return null;
   }
 
@@ -201,17 +219,23 @@
       opt.selected = selectedTargetIds.has(String(channel.peer_id));
       sel.appendChild(opt);
     }
-    // Size the select to exactly fit all options: no inner scrollbar.
-    sel.size = destinations.length;
+    // Fit content on desktop, but cap to viewport so the list stays usable
+    // on small screens and can scroll internally.
+    const maxRows = Math.max(6, Math.floor((window.innerHeight || 800) * 0.35 / 22));
+    sel.size = Math.max(1, Math.min(destinations.length, maxRows));
   }
 
   // The Load more button appears when the modal body is scrolled near
   // the bottom (or when the list is too short to scroll at all), and
   // stays visible while the next older batch is loading.
+  function repostScroller() {
+    return document.querySelector('.repost-modal-main') || document.querySelector('.repost-modal-body');
+  }
+
   function updateLoadMoreVisibility() {
     const btn = $('repostLoadMore');
     if (!btn) return;
-    const scroller = document.querySelector('.repost-modal-body');
+    const scroller = repostScroller();
     let nearBottom = true;
     if (scroller) {
       const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
@@ -378,7 +402,7 @@
           stopPoll();
           loadingMore = false;
           hasMore = Boolean(browse.has_more);
-          const scroller = document.querySelector('.repost-modal-body');
+          const scroller = repostScroller();
           const prevScroll = append && scroller ? scroller.scrollTop : 0;
           renderPosts(browse.posts || []);
           if (append && scroller) {
@@ -478,6 +502,276 @@
     setUrlChannel(null);
   }
 
+  function setDuplicateStatus(text) {
+    const el = $('duplicatesStatus');
+    if (el) el.textContent = text;
+  }
+
+  function renderDuplicateChannels(list) {
+    const box = $('duplicatesChannels');
+    if (!box) return;
+    box.textContent = '';
+    if (!Array.isArray(list) || list.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = 'No bot channels found yet.';
+      box.appendChild(p);
+      return;
+    }
+    const statusLabel = {
+      ready: 'ready',
+      queued: 'queued',
+      fetching: 'loading',
+      failed: 'failed',
+      not_scanned: 'not scanned',
+    };
+    for (const channel of list) {
+      const row = document.createElement('div');
+      row.className = 'duplicates-channel';
+
+      const title = document.createElement('span');
+      title.className = 'duplicates-channel-title';
+      title.textContent = channel.title || channel.peer_id;
+      row.appendChild(title);
+
+      const status = document.createElement('span');
+      const statusClass = channel.status === 'ready'
+        ? 'pill pill-ok'
+        : (channel.status === 'failed' ? 'pill pill-bad' : 'pill pill-muted');
+      status.className = statusClass;
+      status.textContent = statusLabel[channel.status] || channel.status;
+      row.appendChild(status);
+
+      const meta = document.createElement('span');
+      meta.className = 'duplicates-channel-meta';
+      meta.textContent = [
+        channel.username || '',
+        channel.posts ? `${channel.posts} post(s)` : 'no snapshot posts',
+        channel.has_more ? 'more available' : '',
+      ].filter(Boolean).join(' · ');
+      row.appendChild(meta);
+
+      if (channel.error) {
+        const error = document.createElement('span');
+        error.className = 'duplicates-channel-meta';
+        error.textContent = channel.error;
+        row.appendChild(error);
+      }
+      box.appendChild(row);
+    }
+  }
+
+  function renderDuplicatePost(occurrence) {
+    const row = document.createElement('div');
+    row.className = 'repost-post duplicate-post';
+
+    if (occurrence.thumb && (occurrence.kind === 'video' || occurrence.kind === 'gif')) {
+      const img = document.createElement('img');
+      img.className = 'repost-thumb';
+      img.alt = '';
+      img.loading = 'lazy';
+      img.src = `${base}/api/repost/thumb/${encodeURIComponent(String(occurrence.peer_id))}/${Number(occurrence.message_id) || 0}`;
+      row.appendChild(img);
+      row.classList.add('has-thumb');
+    }
+
+    const kind = document.createElement('span');
+    kind.className = 'kind-pill';
+    kind.textContent = occurrence.kind || 'document';
+    row.appendChild(kind);
+
+    const link = occurrenceLink(occurrence);
+    if (link) {
+      const open = document.createElement('a');
+      open.className = 'ghost tiny repost-post-open';
+      open.href = link;
+      open.target = '_blank';
+      open.rel = 'noopener';
+      open.textContent = 'Open post ↗';
+      row.appendChild(open);
+    }
+
+    const main = document.createElement('div');
+    main.className = 'repost-post-main';
+    const name = document.createElement('span');
+    name.className = 'repost-post-name';
+    name.textContent = occurrence.channel_title || occurrence.peer_id;
+    name.title = name.textContent;
+    main.appendChild(name);
+    const meta = document.createElement('span');
+    meta.className = 'muted repost-post-meta';
+    meta.textContent = [
+      occurrence.name || '',
+      fmtBytes(occurrence.size),
+      fmtDate(occurrence.date),
+      `#${occurrence.message_id}`,
+    ].filter(Boolean).join(' · ');
+    main.appendChild(meta);
+    if (occurrence.caption) {
+      const caption = document.createElement('div');
+      caption.className = 'muted repost-caption';
+      caption.textContent = occurrence.caption;
+      caption.title = occurrence.caption;
+      main.appendChild(caption);
+    }
+    row.appendChild(main);
+    return row;
+  }
+
+  function renderDuplicateGroups(groups, scanning) {
+    const box = $('duplicatesGroups');
+    if (!box) return;
+    box.textContent = '';
+    if (!Array.isArray(groups) || groups.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = scanning
+        ? 'Scanning channels… grouped duplicates will appear here as snapshots finish.'
+        : 'No duplicate files found in the saved channel snapshots. Click “Scan all channels” to refresh every channel.';
+      box.appendChild(p);
+      return;
+    }
+    for (const group of groups) {
+      const card = document.createElement('div');
+      card.className = 'duplicate-group';
+
+      const head = document.createElement('div');
+      head.className = 'duplicate-group-head';
+      const name = document.createElement('strong');
+      name.className = 'duplicate-group-name';
+      name.textContent = group.name || 'media';
+      head.appendChild(name);
+      const kind = document.createElement('span');
+      kind.className = 'kind-pill';
+      kind.textContent = group.kind || 'document';
+      head.appendChild(kind);
+      const meta = document.createElement('span');
+      meta.className = 'duplicate-group-meta';
+      meta.textContent = `${group.copies} copy(ies) · ${group.channel_count} channel(s) · ${fmtBytes(group.size)}`;
+      head.appendChild(meta);
+      const id = document.createElement('code');
+      id.className = 'duplicate-group-id';
+      id.textContent = group.file_unique_id;
+      id.title = 'file_unique_id';
+      head.appendChild(id);
+      card.appendChild(head);
+
+      const occurrences = document.createElement('div');
+      occurrences.className = 'duplicate-occurrences';
+      for (const occurrence of (group.occurrences || [])) {
+        if (!occurrence || typeof occurrence !== 'object') continue;
+        occurrences.appendChild(renderDuplicatePost(occurrence));
+      }
+      card.appendChild(occurrences);
+      box.appendChild(card);
+    }
+  }
+
+  function renderDuplicateSummary(summary) {
+    const el = $('duplicatesSummary');
+    if (!el) return;
+    if (!summary) {
+      el.textContent = '';
+      return;
+    }
+    const parts = [`${summary.channels || 0} channel(s)`, `${summary.posts_scanned || 0} post(s) scanned`];
+    if (summary.duplicate_groups) {
+      parts.push(`${summary.duplicate_groups} duplicate group(s)`, `${summary.duplicate_posts || 0} copies`);
+    }
+    el.textContent = parts.join(' · ');
+  }
+
+  async function loadDuplicates(silent = false) {
+    try {
+      const data = await api('/api/repost/duplicates');
+      const summary = data.summary || {};
+      renderDuplicateChannels(data.channels || []);
+      renderDuplicateGroups(data.groups || [], Boolean(summary.scanning));
+      renderDuplicateSummary(summary);
+      if (summary.scanning) {
+        setDuplicateStatus(`Scanning ${summary.ready_channels || 0}/${summary.channels || 0} channels…`);
+      } else if (summary.scan_requested_at) {
+        setDuplicateStatus(`Last scan finished ${fmtDate(summary.scan_requested_at)}.`);
+      } else {
+        setDuplicateStatus('Showing saved channel snapshots. Click “Scan all channels” to refresh every channel.');
+      }
+      return data;
+    } catch (e) {
+      setDuplicateStatus('');
+      if (!silent) toast(e.message, true);
+      throw e;
+    }
+  }
+
+  function stopDuplicatePoll() {
+    if (duplicatePollTimer !== null) {
+      clearInterval(duplicatePollTimer);
+      duplicatePollTimer = null;
+    }
+  }
+
+  function startDuplicatePoll() {
+    stopDuplicatePoll();
+    duplicatePollTicks = 0;
+    duplicatePollTimer = setInterval(async () => {
+      duplicatePollTicks += 1;
+      try {
+        const data = await loadDuplicates(true);
+        if (!data || !data.summary || !data.summary.scanning) {
+          stopDuplicatePoll();
+          setDuplicateStatus('Duplicate scan finished.');
+          toast('Duplicate scan finished.');
+          return;
+        }
+        if (duplicatePollTicks > 150) {
+          stopDuplicatePoll();
+          setDuplicateStatus('Still scanning… the worker may be offline. Retry with “Scan all channels”.');
+          return;
+        }
+      } catch (e) {
+        stopDuplicatePoll();
+        toast(e.message, true);
+      }
+    }, 2000);
+  }
+
+  async function scanAllDuplicates() {
+    const btn = $('duplicatesScan');
+    if (btn) btn.disabled = true;
+    setDuplicateStatus('Queueing a fresh browse for every bot channel…');
+    try {
+      const data = await api('/api/repost/duplicates/scan', { method: 'POST', body: {} });
+      toast(`Queued ${data.queued || 0} channel(s) for duplicate scan.`);
+      await loadDuplicates(true);
+      startDuplicatePoll();
+    } catch (e) {
+      setDuplicateStatus('');
+      toast(e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openDuplicatesModal() {
+    const modal = $('duplicatesModal');
+    if (!modal || !modal.hidden) return;
+    modal.hidden = false;
+    document.body.style.overflow = 'hidden';
+    loadDuplicates(true)
+      .then((data) => {
+        if (data && data.summary && data.summary.scanning) startDuplicatePoll();
+      })
+      .catch(() => {});
+  }
+
+  function closeDuplicatesModal() {
+    const modal = $('duplicatesModal');
+    if (!modal || modal.hidden) return;
+    stopDuplicatePoll();
+    modal.hidden = true;
+    if ($('repostModal') && $('repostModal').hidden) document.body.style.overflow = '';
+  }
+
   async function selectSource(channel, force, openAfter = true) {
     source = channel;
     selectedPostIds.clear();
@@ -527,8 +821,38 @@
         if (e.target === backdrop) closeModal();
       });
     }
+
+    if ($('duplicatesOpen')) {
+      $('duplicatesOpen').addEventListener('click', openDuplicatesModal);
+    }
+    if ($('duplicatesClose')) {
+      $('duplicatesClose').addEventListener('click', closeDuplicatesModal);
+    }
+    if ($('duplicatesDone')) {
+      $('duplicatesDone').addEventListener('click', closeDuplicatesModal);
+    }
+    const duplicatesBackdrop = $('duplicatesModal');
+    if (duplicatesBackdrop) {
+      duplicatesBackdrop.addEventListener('click', (e) => {
+        if (e.target === duplicatesBackdrop) closeDuplicatesModal();
+      });
+    }
+    if ($('duplicatesScan')) {
+      $('duplicatesScan').addEventListener('click', scanAllDuplicates);
+    }
+    if ($('duplicatesRefresh')) {
+      $('duplicatesRefresh').addEventListener('click', () => {
+        loadDuplicates(false).catch(() => {});
+      });
+    }
+
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closeModal();
+      if (e.key !== 'Escape') return;
+      if ($('duplicatesModal') && !$('duplicatesModal').hidden) {
+        closeDuplicatesModal();
+      } else {
+        closeModal();
+      }
     });
     window.addEventListener('popstate', () => {
       const channel = channelFromUrl();
@@ -554,7 +878,7 @@
         if (source) selectSource(source, true);
       });
     }
-    const modalBody = document.querySelector('.repost-modal-body');
+    const modalBody = repostScroller();
     if (modalBody) {
       modalBody.addEventListener('scroll', () => updateLoadMoreVisibility(), { passive: true });
     }

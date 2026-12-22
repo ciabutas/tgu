@@ -13,6 +13,9 @@
   let knownTargets = [];
   let uploading = false;
   let refreshTimer = null;
+  let jobsOffset = 0;
+  let jobsLimit = 50;
+  let jobsStatus = '';
 
   const $ = (id) => document.getElementById(id);
 
@@ -175,12 +178,14 @@
     return `${Math.floor(s / 86400)}d ago`;
   };
 
+  function targetDisplayName(item) {
+    const target = knownTargets.find((candidate) => candidate.peer_id === item
+      || (candidate.username && candidate.username.toLowerCase() === item.toLowerCase()));
+    return target ? target.title : item;
+  }
+
   function targetLabel(value) {
-    return splitTargets(value).map((item) => {
-      const target = knownTargets.find((candidate) => candidate.peer_id === item
-        || (candidate.username && candidate.username.toLowerCase() === item.toLowerCase()));
-      return target ? target.title : item;
-    }).join(', ');
+    return splitTargets(value).map(targetDisplayName).join(', ');
   }
 
   function renderJobs(jobs) {
@@ -193,7 +198,7 @@
       const td = document.createElement('td');
       td.colSpan = 7;
       td.className = 'muted';
-      td.textContent = 'No jobs yet.';
+      td.textContent = jobsOffset > 0 ? 'No jobs on this page.' : 'No jobs yet.';
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -231,7 +236,27 @@
       const targetTd = document.createElement('td');
       targetTd.className = 'job-target';
       targetTd.dataset.label = 'Target';
-      targetTd.textContent = targetLabel(job.target || defaultTarget) || '—';
+      const rawTargets = splitTargets(job.target || defaultTarget);
+      if (rawTargets.length === 0) {
+        targetTd.textContent = '—';
+      } else {
+        rawTargets.forEach((item, index) => {
+          if (index > 0) targetTd.appendChild(document.createTextNode(', '));
+          const target = knownTargets.find((candidate) => candidate.peer_id === item
+            || (candidate.username && candidate.username.toLowerCase() === item.toLowerCase()));
+          const name = target ? target.title : item;
+          const peerId = target ? String(target.peer_id) : (/^-?\d+$/.test(item) ? item : null);
+          if (peerId) {
+            const link = document.createElement('a');
+            link.href = endpoint('/channels') + '?channel=' + encodeURIComponent(peerId);
+            link.textContent = name || peerId;
+            link.title = 'Open channel posts';
+            targetTd.appendChild(link);
+          } else {
+            targetTd.appendChild(document.createTextNode(name || '—'));
+          }
+        });
+      }
       tr.appendChild(targetTd);
 
       const progTd = document.createElement('td');
@@ -311,14 +336,43 @@
         btn.dataset.action = 'cancel';
         btn.dataset.id = job.id;
         actionsTd.appendChild(btn);
-      } else if (job.status === 'failed' || job.status === 'canceled') {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'ghost tiny';
-        btn.textContent = 'retry';
-        btn.dataset.action = 'retry';
-        btn.dataset.id = job.id;
-        actionsTd.appendChild(btn);
+
+        const hard = document.createElement('button');
+        hard.type = 'button';
+        hard.className = 'ghost tiny';
+        hard.textContent = 'force cancel';
+        hard.dataset.action = 'force-cancel';
+        hard.dataset.id = job.id;
+        hard.title = 'Marks as canceled immediately (useful if a worker is stuck)';
+        actionsTd.appendChild(hard);
+      } else if (job.status === 'failed' || job.status === 'canceled' || job.status === 'done') {
+        if (job.status === 'failed' || job.status === 'canceled') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ghost tiny';
+          btn.textContent = 'retry';
+          btn.dataset.action = 'retry';
+          btn.dataset.id = job.id;
+          actionsTd.appendChild(btn);
+        }
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'ghost tiny danger';
+        del.textContent = 'delete';
+        del.dataset.action = 'delete';
+        del.dataset.id = job.id;
+        actionsTd.appendChild(del);
+      }
+      // Safety: allow deleting stuck active rows too via force delete action in menu? keep simple.
+      if (['starting', 'downloading', 'probing', 'uploading'].includes(job.status)) {
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'ghost tiny danger';
+        del.textContent = 'delete';
+        del.dataset.action = 'force-delete';
+        del.dataset.id = job.id;
+        del.title = 'Force-cancel and delete this stuck job';
+        actionsTd.appendChild(del);
       }
       tr.appendChild(actionsTd);
       tbody.appendChild(tr);
@@ -344,12 +398,40 @@
     }
   }
 
+  function renderJobsPaging(paging) {
+    const info = $('jobsPageInfo');
+    const prev = $('jobsPrevBtn');
+    const next = $('jobsNextBtn');
+    const total = paging && Number.isFinite(Number(paging.total)) ? Number(paging.total) : null;
+    const offset = paging ? Number(paging.offset || 0) : jobsOffset;
+    const limit = paging ? Number(paging.limit || jobsLimit) : jobsLimit;
+    const count = $('jobsBody') ? $('jobsBody').querySelectorAll('tr:not(.jobs-empty)').length : 0;
+    if (info) {
+      if (total === null) {
+        info.textContent = '';
+      } else if (total === 0) {
+        info.textContent = 'No jobs';
+      } else {
+        const from = Math.min(total, offset + 1);
+        const to = Math.min(total, offset + count);
+        info.textContent = `${from}-${to} of ${total}`;
+      }
+    }
+    if (prev) prev.disabled = !paging || paging.prev_offset === null || paging.prev_offset === undefined;
+    if (next) next.disabled = !paging || paging.next_offset === null || paging.next_offset === undefined;
+  }
+
   async function refresh() {
     try {
       const health = await api('/api/stats');
-      const data = await api('/api/jobs?limit=50');
+      const qs = new URLSearchParams();
+      qs.set('limit', String(jobsLimit));
+      qs.set('offset', String(jobsOffset));
+      if (jobsStatus) qs.set('status', jobsStatus);
+      const data = await api('/api/jobs?' + qs.toString());
       updateStats(data.stats || health.stats || {}, health.daemon);
       renderJobs(data.jobs || []);
+      renderJobsPaging(data.paging || null);
     } catch (e) {
       if (!uploading) toast(e.message, true);
     }
@@ -641,8 +723,24 @@
         const action = btn.dataset.action;
         btn.disabled = true;
         try {
-          await api(`/api/jobs/${id}/${action}`, { method: 'POST' });
-          toast(action === 'cancel' ? `Job #${id} canceled` : `Job #${id} queued again`);
+          if (action === 'cancel') {
+            await api(`/api/jobs/${id}/cancel`, { method: 'POST', body: {} });
+            toast(`Job #${id} canceled`);
+          } else if (action === 'force-cancel') {
+            await api(`/api/jobs/${id}/cancel`, { method: 'POST', body: { force: true } });
+            toast(`Job #${id} force-canceled`);
+          } else if (action === 'retry') {
+            await api(`/api/jobs/${id}/retry`, { method: 'POST' });
+            toast(`Job #${id} queued again`);
+          } else if (action === 'delete') {
+            if (!confirm(`Delete job #${id}? This removes it from the list.`)) return;
+            await api(`/api/jobs/${id}`, { method: 'DELETE', body: {} });
+            toast(`Job #${id} deleted`);
+          } else if (action === 'force-delete') {
+            if (!confirm(`Force delete job #${id}? This will mark it canceled and remove it from the list.`)) return;
+            await api(`/api/jobs/${id}`, { method: 'DELETE', body: { force: true } });
+            toast(`Job #${id} deleted`);
+          }
           await refresh();
         } catch (err) {
           toast(err.message, true);
@@ -654,6 +752,46 @@
 
     if ($('refreshBtn')) {
       $('refreshBtn').addEventListener('click', refresh);
+    }
+
+    if ($('jobsPrevBtn')) {
+      $('jobsPrevBtn').addEventListener('click', async () => {
+        jobsOffset = Math.max(0, jobsOffset - jobsLimit);
+        await refresh();
+      });
+    }
+    if ($('jobsNextBtn')) {
+      $('jobsNextBtn').addEventListener('click', async () => {
+        jobsOffset = jobsOffset + jobsLimit;
+        await refresh();
+      });
+    }
+    if ($('jobsStatusFilter')) {
+      $('jobsStatusFilter').addEventListener('change', async (e) => {
+        jobsStatus = e.target.value || '';
+        jobsOffset = 0;
+        await refresh();
+      });
+    }
+    if ($('jobsClearBtn')) {
+      $('jobsClearBtn').addEventListener('click', async () => {
+        const status = jobsStatus || '';
+        const label = status ? `${status} jobs` : 'finished jobs (done/failed/canceled)';
+        if (!confirm(`Delete ${label} from the list? This cannot be undone.`)) return;
+        const btn = $('jobsClearBtn');
+        if (btn) btn.disabled = true;
+        try {
+          const body = status ? { status, scope: 'status' } : { scope: 'terminal' };
+          const data = await api('/api/jobs', { method: 'DELETE', body });
+          toast(`Deleted ${data.deleted || 0} job(s)`);
+          jobsOffset = 0;
+          await refresh();
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
     }
   }
 

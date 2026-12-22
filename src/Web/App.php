@@ -151,6 +151,12 @@ final class App
                 return;
             }
 
+            if ($path === '/logs') {
+                $this->requireOwnerPage();
+                $this->handleLogs($method);
+                return;
+            }
+
             if ($path === '/repost') {
                 // Old URL: the page is now called Channels. Keep shared
                 // links (?channel=...) working.
@@ -220,13 +226,57 @@ final class App
         }
         if (preg_match('#^/jobs/(\d+)/cancel$#', $path, $m) && $method === 'POST') {
             $job = $this->getOwnedJob((int) $m[1]);
-            $ok = $job !== null && $this->queue->cancel((int) $job['id']);
+            try {
+                $body = Util::readJsonBody();
+            } catch (\Throwable) {
+                $body = [];
+            }
+            $force = !empty($body['force']);
+            $ok = $job !== null && $this->queue->cancel((int) $job['id'], $force);
             Util::json(['ok' => $ok], $ok ? 200 : 409);
         }
         if (preg_match('#^/jobs/(\d+)/retry$#', $path, $m) && $method === 'POST') {
             $job = $this->getOwnedJob((int) $m[1]);
             $ok = $job !== null && $this->queue->retry((int) $job['id']);
             Util::json(['ok' => $ok], $ok ? 200 : 409);
+        }
+        if (preg_match('#^/jobs/(\d+)$#', $path, $m) && $method === 'DELETE') {
+            $job = $this->getOwnedJob((int) $m[1]);
+            if ($job === null) {
+                $this->error('Job not found', 404);
+            }
+            $status = (string) ($job['status'] ?? '');
+            $active = in_array($status, Queue::ACTIVE_STATUSES, true);
+            try {
+                $body = Util::readJsonBody();
+            } catch (\Throwable) {
+                $body = [];
+            }
+            $force = !empty($body['force']);
+            if ($active && !$force) {
+                $this->error('Job is active. Cancel it first or use force delete.', 409);
+            }
+            if ($active && $force) {
+                $this->queue->cancel((int) $job['id'], true);
+            }
+            $ok = $this->queue->delete((int) $job['id']);
+            Util::json(['ok' => $ok], $ok ? 200 : 404);
+        }
+        if ($path === '/jobs' && $method === 'DELETE') {
+            try {
+                $body = Util::readJsonBody();
+            } catch (\Throwable) {
+                $body = [];
+            }
+            $status = isset($body['status']) ? trim((string) $body['status']) : null;
+            $scope = isset($body['scope']) ? trim((string) $body['scope']) : 'terminal';
+            $userId = $this->isOwner() ? null : $this->currentUserId();
+            if ($status !== null && $status !== '' && !in_array($status, array_merge(Queue::ACTIVE_STATUSES, Queue::TERMINAL_STATUSES), true)) {
+                $this->error('Invalid status', 422);
+            }
+            $onlyTerminal = $scope !== 'all';
+            $deleted = $this->queue->deleteMany($status !== '' ? $status : null, $userId, $onlyTerminal);
+            Util::json(['ok' => true, 'deleted' => $deleted]);
         }
         if (preg_match('#^/jobs/(\d+)/download$#', $path, $m) && $method === 'POST') {
             $this->requestJobDownload((int) $m[1]);
@@ -239,6 +289,20 @@ final class App
         }
         if ($path === '/repost/channels' && $method === 'GET') {
             $this->repostChannels();
+        }
+        if ($path === '/repost/duplicates' && $method === 'GET') {
+            $this->repostDuplicates();
+        }
+        if ($path === '/repost/duplicates/scan' && $method === 'POST') {
+            $this->startRepostDuplicateScan();
+        }
+        if ($path === '/logs' && $method === 'GET') {
+            $this->requireOwnerApi();
+            $this->logsApi();
+        }
+        if ($path === '/logs/clear' && $method === 'POST') {
+            $this->requireOwnerApi();
+            $this->clearLogApi();
         }
         if ($path === '/repost/browse' && $method === 'POST') {
             $this->requestRepostBrowseApi();
@@ -297,8 +361,29 @@ final class App
             $this->waitForJob((int) $m[1]);
         }
         if (preg_match('#^/jobs/(\d+)/cancel$#', $path, $m) && $method === 'POST') {
-            $ok = $this->queue->cancel((int) $m[1]);
+            try { $body = Util::readJsonBody(); } catch (\Throwable) { $body = []; }
+            $force = !empty($body['force']);
+            $ok = $this->queue->cancel((int) $m[1], $force);
             Util::json(['ok' => $ok], $ok ? 200 : 409);
+        }
+        if (preg_match('#^/jobs/(\d+)$#', $path, $m) && $method === 'DELETE') {
+            $job = $this->queue->get((int) $m[1]);
+            if ($job === null) { $this->error('Job not found', 404); }
+            try { $body = Util::readJsonBody(); } catch (\Throwable) { $body = []; }
+            $force = !empty($body['force']);
+            $active = in_array((string)$job['status'], Queue::ACTIVE_STATUSES, true);
+            if ($active && !$force) { $this->error('Job is active. Cancel it first or use force delete.', 409); }
+            if ($active && $force) { $this->queue->cancel((int)$job['id'], true); }
+            $ok = $this->queue->delete((int) $job['id']);
+            Util::json(['ok' => $ok], $ok ? 200 : 404);
+        }
+        if ($path === '/jobs' && $method === 'DELETE') {
+            try { $body = Util::readJsonBody(); } catch (\Throwable) { $body = []; }
+            $status = isset($body['status']) ? trim((string) $body['status']) : null;
+            $scope = isset($body['scope']) ? trim((string) $body['scope']) : 'terminal';
+            $onlyTerminal = $scope !== 'all';
+            $deleted = $this->queue->deleteMany($status !== '' ? $status : null, null, $onlyTerminal);
+            Util::json(['ok' => true, 'deleted' => $deleted]);
         }
         if ($path === '/uploads' && $method === 'POST') {
             $this->createUpload(true);
@@ -549,6 +634,202 @@ final class App
     {
         $this->requireOwnerApi();
         Util::json(['channels' => $this->queue->listTargets()]);
+    }
+
+    /** Queue a fresh browse of every known bot channel for duplicate detection. */
+    private function startRepostDuplicateScan(): void
+    {
+        $this->requireOwnerApi();
+        $targets = $this->queue->listTargets();
+        if ($targets === []) {
+            $this->error('No bot channels found. Add the bot as a channel admin first.', 409);
+        }
+        $queued = [];
+        foreach ($targets as $target) {
+            $row = $this->queue->requestRepostBrowse(
+                (string) $target['peer_id'],
+                (string) $target['title'],
+                $target['username'] !== null && $target['username'] !== '' ? (string) $target['username'] : null,
+                true,
+                'full',
+            );
+            $queued[] = $this->queue->publicRepostBrowse($row);
+        }
+        $this->queue->setMeta('duplicate_scan_requested_at', (string) time());
+        $this->queue->setMeta('duplicate_scan_targets', (string) count($targets));
+        Util::json([
+            'ok' => true,
+            'queued' => count($queued),
+            'scanning' => true,
+            'scan_requested_at' => time(),
+            'channels' => $queued,
+        ], 202);
+    }
+
+    /**
+     * Group media posts from every ready channel snapshot by Bot API
+     * file_unique_id. Unlike file_id, file_unique_id is stable for the
+     * same file across chats and bots, so it is the right duplicate key.
+     */
+    private function repostDuplicates(): void
+    {
+        $this->requireOwnerApi();
+        $targets = $this->queue->listTargets();
+        $targetByPeer = [];
+        foreach ($targets as $target) {
+            $targetByPeer[(string) $target['peer_id']] = $target;
+        }
+
+        $rows = $this->queue->listRepostBrowses();
+        $channels = [];
+        $seenPeers = [];
+        $groups = [];
+        $statusCounts = [
+            'ready' => 0,
+            'queued' => 0,
+            'fetching' => 0,
+            'failed' => 0,
+            'not_scanned' => 0,
+        ];
+        $postsScanned = 0;
+
+        foreach ($rows as $row) {
+            $peerId = (string) $row['peer_id'];
+            $seenPeers[$peerId] = true;
+            $browse = $this->queue->publicRepostBrowse($row);
+            $status = (string) $row['status'];
+            if (!isset($statusCounts[$status])) {
+                $status = 'failed';
+            }
+            $statusCounts[$status]++;
+            $channels[] = [
+                'peer_id' => $peerId,
+                'title' => (string) ($targetByPeer[$peerId]['title'] ?? $row['title'] ?? $peerId),
+                'username' => $targetByPeer[$peerId]['username'] ?? ($row['username'] ?? null),
+                'status' => $status,
+                'tracked' => isset($targetByPeer[$peerId]),
+                'posts' => count($browse['posts'] ?? []),
+                'has_more' => (bool) ($browse['has_more'] ?? false),
+                'error' => $browse['error'] ?? null,
+                'updated_at' => (int) ($browse['updated_at'] ?? 0),
+            ];
+            // Include posts from a queued/fetching snapshot too: a bulk
+            // scan preserves the previous posts until the worker finishes,
+            // so grouped results stay visible while every channel refreshes.
+            foreach ($browse['posts'] as $post) {
+                if (!is_array($post)) {
+                    continue;
+                }
+                $postsScanned++;
+                $fileUniqueId = trim((string) ($post['file_unique_id'] ?? ''));
+                if ($fileUniqueId === '') {
+                    // Without a stable unique id we cannot safely group a file.
+                    continue;
+                }
+                $messageId = (int) ($post['message_id'] ?? 0);
+                $name = trim((string) ($post['name'] ?? ''));
+                $occurrence = [
+                    'peer_id' => $peerId,
+                    'channel_title' => (string) ($targetByPeer[$peerId]['title'] ?? $row['title'] ?? $peerId),
+                    'channel_username' => $targetByPeer[$peerId]['username'] ?? ($row['username'] ?? null),
+                    'message_id' => $messageId,
+                    'name' => $name,
+                    'kind' => (string) ($post['kind'] ?? 'document'),
+                    'mime' => $post['mime'] ?? null,
+                    'size' => (int) ($post['size'] ?? 0),
+                    'date' => (int) ($post['date'] ?? 0),
+                    'caption' => (string) ($post['caption'] ?? ''),
+                    'thumb' => (string) ($post['thumb'] ?? ''),
+                    'file_id' => (string) ($post['file_id'] ?? ''),
+                    'file_unique_id' => $fileUniqueId,
+                ];
+                if (!isset($groups[$fileUniqueId])) {
+                    $groups[$fileUniqueId] = [
+                        'file_unique_id' => $fileUniqueId,
+                        'name' => '',
+                        'kind' => $occurrence['kind'],
+                        'mime' => $occurrence['mime'],
+                        'size' => 0,
+                        'channel_count' => 0,
+                        'copies' => 0,
+                        'channels' => [],
+                        'occurrences' => [],
+                    ];
+                }
+                $group = &$groups[$fileUniqueId];
+                if ($group['name'] === '' && $name !== '') {
+                    $group['name'] = $name;
+                }
+                if ($occurrence['size'] > $group['size']) {
+                    $group['size'] = $occurrence['size'];
+                }
+                $group['channels'][$peerId] = true;
+                $group['occurrences'][] = $occurrence;
+                unset($group);
+            }
+        }
+
+        foreach ($targets as $target) {
+            $peerId = (string) $target['peer_id'];
+            if (isset($seenPeers[$peerId])) {
+                continue;
+            }
+            $statusCounts['not_scanned']++;
+            $channels[] = [
+                'peer_id' => $peerId,
+                'title' => (string) $target['title'],
+                'username' => $target['username'],
+                'status' => 'not_scanned',
+                'tracked' => true,
+                'posts' => 0,
+                'has_more' => false,
+                'error' => null,
+                'updated_at' => 0,
+            ];
+        }
+
+        $duplicates = [];
+        foreach ($groups as $group) {
+            if (count($group['occurrences']) < 2) {
+                continue;
+            }
+            $group['channel_count'] = count($group['channels']);
+            $group['copies'] = count($group['occurrences']);
+            if ($group['name'] === '') {
+                $group['name'] = 'media-' . mb_substr($group['file_unique_id'], 0, 8);
+            }
+            unset($group['channels']);
+            usort($group['occurrences'], static function (array $a, array $b): int {
+                $byChannel = strcasecmp((string) $a['channel_title'], (string) $b['channel_title']);
+                return $byChannel !== 0 ? $byChannel : ((int) $a['message_id'] <=> (int) $b['message_id']);
+            });
+            $duplicates[] = $group;
+        }
+        usort($duplicates, static fn (array $a, array $b): int => (
+            [$b['copies'], $b['channel_count'], $b['size'], $a['name']]
+            <=> [$a['copies'], $a['channel_count'], $a['size'], $b['name']]
+        ));
+
+        usort($channels, static fn (array $a, array $b): int => strcasecmp((string) $a['title'], (string) $b['title']));
+        $scanRequestedAt = $this->queue->getMeta('duplicate_scan_requested_at');
+        Util::json([
+            'groups' => $duplicates,
+            'channels' => $channels,
+            'summary' => [
+                'channels' => count($channels),
+                'ready_channels' => $statusCounts['ready'],
+                'queued_channels' => $statusCounts['queued'],
+                'fetching_channels' => $statusCounts['fetching'],
+                'failed_channels' => $statusCounts['failed'],
+                'not_scanned_channels' => $statusCounts['not_scanned'],
+                'scanning' => $statusCounts['queued'] > 0 || $statusCounts['fetching'] > 0,
+                'scan_requested_at' => $scanRequestedAt !== null ? (int) $scanRequestedAt : null,
+                'posts_scanned' => $postsScanned,
+                'duplicate_groups' => count($duplicates),
+                'duplicate_posts' => array_sum(array_map(static fn (array $g): int => $g['copies'], $duplicates)),
+            ],
+            'identifier' => 'file_unique_id',
+        ]);
     }
 
     /** @return array{peer_id:string,title:string,username:?string}|null */
@@ -869,7 +1150,7 @@ final class App
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
         $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
         $bot = $this->botApi->getMe();
-        $botName = $bot !== null ? '@' . (string) ($bot['username'] ?? 'bot') : 'the bot';
+        $botName = is_array($bot) && (string) ($bot['username'] ?? '') !== '' ? '@' . (string) $bot['username'] : 'the bot';
         $siteNav = $this->renderSiteNav('/channels');
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
@@ -890,6 +1171,9 @@ final class App
     <div>
       <h1>Channels</h1>
       <p class="muted">Pick a channel {$botName} can see and press <strong>Browse posts</strong> — a window opens with the channel list on the left and its recent media posts on the right. Tick posts and destination channels, then re-post. Files are copied inside Telegram by their stored file_id — nothing is downloaded or re-uploaded, so it is instant even for large files.</p>
+    </div>
+    <div class="repost-head-actions">
+      <button type="button" id="duplicatesOpen" class="ghost">Duplicate files</button>
     </div>
   </div>
 
@@ -940,6 +1224,40 @@ final class App
     </div>
   </div>
 </div>
+
+<div class="modal-backdrop" id="duplicatesModal" hidden>
+  <div class="modal-card duplicates-modal" role="dialog" aria-modal="true" aria-label="Duplicate files">
+    <div class="modal-head">
+      <div>
+        <h2>Duplicate files</h2>
+        <p class="muted">Same file found in more than one channel snapshot, grouped by its stable <code>file_unique_id</code>.</p>
+      </div>
+      <button type="button" id="duplicatesClose" class="ghost tiny">✕ Close</button>
+    </div>
+    <div class="duplicates-toolbar">
+      <button type="button" id="duplicatesScan" class="button">Scan all channels</button>
+      <button type="button" id="duplicatesRefresh" class="ghost">Refresh results</button>
+      <span id="duplicatesStatus" class="muted" role="status"></span>
+    </div>
+    <div class="repost-modal-body duplicates-body">
+      <aside class="repost-modal-left">
+        <h3>Scan status</h3>
+        <div id="duplicatesChannels" class="duplicates-channels"></div>
+      </aside>
+      <section class="repost-modal-main">
+        <div class="setup-head">
+          <h3>Grouped duplicates</h3>
+          <span id="duplicatesSummary" class="muted"></span>
+        </div>
+        <div id="duplicatesGroups" class="repost-posts duplicates-groups"></div>
+      </section>
+    </div>
+    <div class="modal-foot">
+      <span class="muted">Copies are listed like channel posts; each group shares one file_unique_id.</span>
+      <button type="button" id="duplicatesDone" class="ghost">Done</button>
+    </div>
+  </div>
+</div>
 <script src="{$base}/assets/repost.js" defer></script>
 </body>
 </html>
@@ -950,14 +1268,26 @@ HTML;
     private function listJobs(): void
     {
         $limit = (int) ($_GET['limit'] ?? 50);
-        $offset = (int) ($_GET['offset'] ?? 0);
+        $offset = max(0, (int) ($_GET['offset'] ?? 0));
         $status = isset($_GET['status']) ? trim((string) $_GET['status']) : null;
         if ($status === '') {
             $status = null;
         }
         $userId = $this->isOwner() ? null : $this->currentUserId();
+        $total = $this->queue->count($status, $userId);
         $jobs = array_map(fn (array $job) => $this->queue->publicJob($job), $this->queue->list($limit, $status, $offset, $userId));
-        Util::json(['jobs' => $jobs, 'stats' => $this->queue->stats($userId)]);
+        $nextOffset = $offset + count($jobs);
+        Util::json([
+            'jobs' => $jobs,
+            'stats' => $this->queue->stats($userId),
+            'paging' => [
+                'offset' => $offset,
+                'limit' => max(1, min($limit, 200)),
+                'total' => $total,
+                'next_offset' => $nextOffset < $total ? $nextOffset : null,
+                'prev_offset' => $offset > 0 ? max(0, $offset - max(1, min($limit, 200))) : null,
+            ],
+        ]);
     }
 
     private function listTargets(): void
@@ -2043,6 +2373,7 @@ HTML;
             if ($owner) {
                 $items[] = ['/channels', 'Channels'];
                 $items[] = ['/users', 'Users'];
+                $items[] = ['/logs', 'Logs'];
                 if ($this->setupAccessAllowed()) {
                     $items[] = ['/setup', 'Setup'];
                 }
@@ -2096,13 +2427,19 @@ HTML;
         }
 
         $bot = $this->botApi->getMe();
-        $botName = $bot !== null ? '@' . (string) ($bot['username'] ?? 'bot') : 'the bot';
-        
+        $botUsername = is_array($bot) ? (string) ($bot['username'] ?? '') : '';
+        $botName = $botUsername !== '' ? '@' . $botUsername : 'the bot';
+
         $brandHref = htmlspecialchars($this->url($authed ? '/' : ($limitedUser !== null ? '/profile' : '/setup')), ENT_QUOTES);
         $brand = '<div><a class="nav-brand" href="' . $brandHref . '">'
             . '<img src="' . $base . '/assets/favicon.svg" alt="" width="22" height="22">'
-            . '<span>TG Uploader</span></a> 
-            <a href="https://t.me/'.$bot['username'].'" class="nav-chan"> <span>'.$botName.'</span> </a></div>';
+            . '<span>TG Uploader</span></a>';
+        if ($botUsername !== '') {
+            $brand .= ' <a href="https://t.me/' . rawurlencode($botUsername) . '" class="nav-chan"><span>' . Util::e($botName) . '</span></a>';
+        } else {
+            $brand .= ' <span class="nav-chan"><span>' . Util::e($botName) . '</span></span>';
+        }
+        $brand .= '</div>';
         $banner = '';
         if ($limitedUser !== null) {
             $suspended = (string) ($limitedUser['status'] ?? '') === Users::STATUS_SUSPENDED;
@@ -2841,7 +3178,7 @@ HTML;
         $siteNav = $this->renderSiteNav('/channels');
         $channels = $this->users->listChannels((int) $user['id']);
         $bot = $this->botApi->getMe();
-        $botName = $bot !== null ? '@' . (string) ($bot['username'] ?? 'bot') : 'the bot';
+        $botName = is_array($bot) && (string) ($bot['username'] ?? '') !== '' ? '@' . (string) $bot['username'] : 'the bot';
         $rows = '';
         foreach ($channels as $ch) {
             $title = Util::e((string) $ch['title']);
@@ -3223,6 +3560,239 @@ HTML;
         return [$notice, null];
     }
 
+
+    /**
+     * @return array<string,string> name => absolute path
+     */
+    private function logFiles(): array
+    {
+        $dir = rtrim($this->config->logDir, '/');
+        $files = [
+            'worker' => $dir . '/worker.log',
+            'bot' => $dir . '/bot.log',
+            'web' => $dir . '/web.log',
+            'daemon' => $dir . '/daemon.log',
+            'madeline' => $dir . '/MadelineProto.log',
+        ];
+        foreach (glob($dir . '/*.log') ?: [] as $path) {
+            if (!is_file($path)) continue;
+            $base = basename($path);
+            $name = preg_replace('/\\.log$/', '', $base) ?: $base;
+            $key = strtolower((string) $name);
+            if (!isset($files[$key])) {
+                $files[$key] = $path;
+            }
+        }
+        return $files;
+    }
+
+    private function tailFile(string $path, int $lines = 200, int $maxBytes = 262144): string
+    {
+        if (!is_file($path) || !is_readable($path)) {
+            return '';
+        }
+        $size = (int) @filesize($path);
+        if ($size <= 0) {
+            return '';
+        }
+        $fh = @fopen($path, 'rb');
+        if ($fh === false) {
+            return '';
+        }
+        $read = min($size, $maxBytes);
+        if ($read < $size) {
+            fseek($fh, -$read, SEEK_END);
+        }
+        $data = stream_get_contents($fh) ?: '';
+        fclose($fh);
+        if ($read < $size) {
+            $pos = strpos($data, "\n");
+            if ($pos !== false) {
+                $data = substr($data, $pos + 1);
+            }
+            $data = "[... showing last " . Util::formatBytes(strlen($data)) . " of " . Util::formatBytes($size) . " ...]\n" . $data;
+        }
+        $parts = preg_split("/\\r?\\n/", rtrim($data, "\n"));
+        if (!is_array($parts)) {
+            return $data;
+        }
+        if (count($parts) > $lines) {
+            $parts = array_slice($parts, -$lines);
+        }
+        return implode("\n", $parts);
+    }
+
+    private function handleLogs(string $method): void
+    {
+        $this->renderLogs();
+    }
+
+    private function clearLogApi(): void
+    {
+        try {
+            $body = Util::readJsonBody();
+        } catch (\Throwable) {
+            $body = [];
+        }
+        $name = trim((string) ($body['file'] ?? ($_GET['file'] ?? '')));
+        $files = $this->logFiles();
+        if ($name === '' || !isset($files[$name])) {
+            $lower = strtolower($name);
+            if ($name !== '' && isset($files[$lower])) {
+                $name = $lower;
+            } else {
+                $this->error('Unknown log file', 422);
+            }
+        }
+        $path = $files[$name];
+        $dir = realpath($this->config->logDir);
+        $real = realpath($path);
+        $target = $real !== false ? $real : $path;
+        $dirPrefix = $dir !== false ? ($dir . DIRECTORY_SEPARATOR) : (rtrim($this->config->logDir, '/') . '/');
+        if (!str_starts_with($target, $dirPrefix)) {
+            $this->error('Invalid log path', 400);
+        }
+        if (!is_file($path)) {
+            Util::json(['ok' => true, 'file' => $name, 'cleared' => false, 'missing' => true]);
+        }
+        $ok = @file_put_contents($path, '', LOCK_EX);
+        if ($ok === false) {
+            $this->error('Failed to clear log file', 500);
+        }
+        @chmod($path, 0600);
+        clearstatcache(true, $path);
+        Util::json(['ok' => true, 'file' => $name, 'cleared' => true, 'size' => 0]);
+    }
+
+    private function logsApi(): void
+    {
+        $files = $this->logFiles();
+        $name = trim((string) ($_GET['file'] ?? ''));
+        if ($name === '' || !isset($files[$name])) {
+            $lower = strtolower($name);
+            if ($name !== '' && isset($files[$lower])) {
+                $name = $lower;
+            } else {
+                $name = '';
+                foreach (['worker', 'bot', 'daemon', 'web', 'madeline', 'madelineproto'] as $candidate) {
+                    if (isset($files[$candidate]) && is_file($files[$candidate]) && (int) @filesize($files[$candidate]) > 0) {
+                        $name = $candidate;
+                        break;
+                    }
+                }
+                if ($name === '') {
+                    foreach ($files as $candidate => $p) {
+                        $name = $candidate;
+                        break;
+                    }
+                }
+                if ($name === '') {
+                    $name = 'worker';
+                }
+            }
+        }
+        $lines = (int) ($_GET['lines'] ?? 200);
+        $lines = max(20, min(2000, $lines));
+        $q = trim((string) ($_GET['q'] ?? ''));
+        $path = $files[$name] ?? '';
+        $content = $path !== '' ? $this->tailFile($path, $q !== '' ? max($lines, 2000) : $lines) : '';
+        if ($q !== '' && $content !== '') {
+            $filtered = [];
+            foreach (preg_split("/\\r?\\n/", $content) as $line) {
+                if ($line !== '' && stripos($line, $q) !== false) {
+                    $filtered[] = $line;
+                }
+            }
+            $filtered = array_slice($filtered, -$lines);
+            $content = implode("\n", $filtered);
+        }
+        $meta = [];
+        foreach ($files as $key => $p) {
+            $exists = is_file($p);
+            $meta[] = [
+                'name' => $key,
+                'path' => basename($p),
+                'full_path' => $p,
+                'exists' => $exists,
+                'readable' => $exists && is_readable($p),
+                'size' => $exists ? (int) @filesize($p) : 0,
+                'mtime' => $exists ? (int) @filemtime($p) : null,
+            ];
+        }
+        $selected = null;
+        foreach ($meta as $m) {
+            if ($m['name'] === $name) { $selected = $m; break; }
+        }
+        Util::json([
+            'file' => $name,
+            'lines' => $lines,
+            'query' => $q,
+            'content' => $content,
+            'files' => $meta,
+            'selected' => $selected,
+            'log_dir' => rtrim($this->config->logDir, '/'),
+        ]);
+    }
+
+    private function renderLogs(): void
+    {
+        $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
+        $csrf = htmlspecialchars((string) ($_SESSION['csrf'] ?? ''), ENT_QUOTES);
+        $siteNav = $this->renderSiteNav('/logs');
+        header('Content-Type: text/html; charset=utf-8');
+        echo <<<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TG Uploader · Logs</title>
+<script src="{$base}/assets/theme.js"></script>
+<link rel="stylesheet" href="{$base}/assets/app.css">
+<link rel="stylesheet" href="{$base}/assets/logs.css">
+<link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
+</head>
+<body data-base="{$base}" data-csrf="{$csrf}">
+{$siteNav}
+<main class="login-card setup-card setup-wide-xl">
+  <div class="setup-head">
+    <div>
+      <h1>Logs</h1>
+      <p class="muted">View recent daemon/worker/web log output. Owner only.</p>
+    </div>
+  </div>
+  <section class="panel">
+    <div class="logs-toolbar">
+      <label>File
+        <select id="logFile"></select>
+      </label>
+      <label>Lines
+        <select id="logLines">
+          <option value="100">100</option>
+          <option value="200" selected>200</option>
+          <option value="500">500</option>
+          <option value="1000">1000</option>
+          <option value="2000">2000</option>
+        </select>
+      </label>
+      <label class="logs-filter">Filter
+        <input id="logQuery" type="text" placeholder="optional text filter">
+      </label>
+      <label><span>&nbsp;</span><button type="button" id="logRefresh" class="ghost">Refresh</button></label>
+      <label><span>&nbsp;</span><button type="button" id="logAuto" class="ghost">Auto: off</button></label>
+      <label><span>&nbsp;</span><button type="button" id="logBottom" class="ghost">Scroll bottom</button></label>
+      <label><span>&nbsp;</span><button type="button" id="logClear" class="ghost danger">Clear log</button></label>
+    </div>
+    <div id="logMeta" class="logs-meta"></div>
+    <pre id="logOutput" class="logs-output">Loading…</pre>
+  </section>
+</main>
+<script src="{$base}/assets/logs.js" defer></script>
+</body>
+</html>
+HTML;
+        exit;
+    }
     private function renderUsers(?string $error = null, ?string $notice = null): void
     {
         $base = htmlspecialchars($this->config->basePath === '/' ? '' : $this->config->basePath, ENT_QUOTES);
@@ -3500,9 +4070,23 @@ HTML;
   </div>
 
   <section class="panel">
-    <div class="panel-head">
+    <div class="panel-head jobs-panel-head">
       <h2>Jobs</h2>
-      <button type="button" class="ghost" id="refreshBtn">Refresh</button>
+      <div class="jobs-toolbar">
+        <button type="button" class="ghost" id="refreshBtn">Refresh</button>
+        <select id="jobsStatusFilter" class="ghost">
+          <option value="">All statuses</option>
+          <option value="queued">Queued</option>
+          <option value="starting">Starting</option>
+          <option value="downloading">Downloading</option>
+          <option value="probing">Probing</option>
+          <option value="uploading">Uploading</option>
+          <option value="done">Done</option>
+          <option value="failed">Failed</option>
+          <option value="canceled">Canceled</option>
+        </select>
+        <button type="button" class="ghost danger" id="jobsClearBtn" title="Delete finished jobs from the list">Clear list</button>
+      </div>
     </div>
     <div class="table-wrap">
       <table class="jobs-table">
@@ -3513,6 +4097,13 @@ HTML;
           <tr class="jobs-empty"><td colspan="7" class="muted">Loading…</td></tr>
         </tbody>
       </table>
+    </div>
+    <div class="jobs-pager">
+      <span id="jobsPageInfo" class="muted"></span>
+      <div class="jobs-pager-actions">
+        <button id="jobsPrevBtn" class="ghost" type="button">← Newer</button>
+        <button id="jobsNextBtn" class="ghost" type="button">Older →</button>
+      </div>
     </div>
   </section>
 </main>
