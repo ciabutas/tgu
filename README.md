@@ -8,9 +8,14 @@ It logs in with a **bot token** (no phone/user session), so MTProto bot uploads 
 web panel/API. The dashboard's **download** button next to a finished job's `file_id` fetches
 the file back from Telegram through the worker (so files over the Bot API's 20 MB download cap
 work too) and downloads it in the browser; the staged copy is deleted after serving. The owner-only
-**Repost** page lists channels the bot can see (with links to the channels themselves); picking one
-opens a modal with its recent media posts — loaded by the worker over MTProto, with a preview
-thumbnail for videos. Posts can be ticked several at once (Shift+click selects a range) and
+**Channels** page (`/channels`) lists channels the bot can see (with links to the channels
+themselves); picking one opens a modal with its recent media posts — loaded by the worker
+over MTProto, with a preview thumbnail for videos. Each channel's **Browse posts** control is
+a real link to `/channels/<peer_id>`: a plain click opens the modal, a modified click
+(new tab or window) opens the same URL in a new tab, and opening such a link reopens that
+channel's modal. The URL updates when the modal opens or closes, so Back/Forward and shared
+links work. The old `/repost` URL redirects (303) to `/channels` and keeps its query string.
+Telegram users (not the owner) keep `/channels` for their own **My channels** page. Posts can be ticked several at once (Shift+click selects a range) and
 re-posted to one or more other channels (picked in the modal's left pane) instantly by their
 stored `file_id`, with no re-upload. With no destination selected, a re-post goes to the source
 channel itself. The **Re-upload** button instead downloads selected posts in the worker and
@@ -34,6 +39,7 @@ button that fetches the next 50 older posts.
 - Optional multi-user access via Telegram phone login: the owner approves/suspends users,
   users see only their own jobs and channels where they are Telegram admins, and uploads use
   the shared bot token.
+- Optional Google and MetaMask sign-in for linked Telegram users.
 - Send one job to several channels at once; the worker resolves/downloads the source only once.
 - Bearer-token HTTP API for automation.
 - Telegram bot commands for targeting, queueing, status, cancel, and retry.
@@ -229,7 +235,7 @@ Other people can click **sign in with Telegram** on the login page (unless
 `ALLOW_TELEGRAM_SIGNUP=false`). They complete the normal Telegram phone/code/2FA flow; new
 accounts start as `pending` and stay signed in on a limited **Profile** page with a
 **Waiting for approval** banner until the owner approves them in **Users**. While pending (or
-suspended) they can only link/unlink Google and delete their account; the rest of the panel is
+suspended) they can only link/unlink Google or MetaMask and delete their account; the rest of the panel is
 unavailable. After approval, each user opens **My channels**, refreshes the list of channels
 where they are a Telegram admin, and adds the bot as an admin to any channel they want to use.
 Only bot-admin channels appear in the web picker, and jobs/uploads are scoped to that user. The
@@ -247,16 +253,37 @@ server migrations via the users export/import above. Pending and suspended users
 or unlink Google from their Profile page even though the rest of the panel is locked. With
 either credential missing, no Google screens or buttons appear at all and `/google` answers 503.
 
+#### MetaMask sign-in
+
+No server setup is needed for MetaMask; the button works in any browser with the MetaMask
+extension. A signed-in Telegram user (including pending or suspended) links a wallet from
+their **Profile** page with **Link MetaMask**. Linking asks the wallet to sign a message that
+contains the current date and a random string (nonce). After linking, the login page offers
+**Sign in with MetaMask**, and that wallet opens the very same user (same status and
+channels). Every sign-in asks for a fresh signature of a new message with a new date and
+nonce, so an old signature cannot be reused.
+
+The flow uses two routes: `GET /metamask/nonce` returns the sign-in message as JSON and
+stores a one-time challenge in the session (10 minute expiry), and `POST /metamask/callback`
+receives the wallet address and signature plus the CSRF token. The server rebuilds the
+exact message, recovers the signing address from the signature (EIP-191 `personal_sign`,
+checked in pure PHP with the existing `phpseclib` dependency), and requires it to match.
+Wallet addresses are stored lowercase. A wallet already linked to another user is rejected.
+Linking never changes the user's status. Pending and suspended users can link or unlink
+MetaMask from Profile even though the rest of the panel is locked; a MetaMask sign-in for
+such an account lands on Profile with the status banner. With no extension installed, the
+button shows a short error message.
+
 #### Profile page and deleting your account
 
 Telegram users get a **Profile** page (`/profile`, linked from the dashboard nav) with their
-account details, the Google link/unlink controls, and a **Delete account** section. Deleting
+account details, the Google and MetaMask link/unlink controls, and a **Delete account** section. Deleting
 requires ticking the confirmation box and permanently removes the account and everything tied
-to it: profile/phone, Google link, channel list, all jobs (including queued/running ones),
+to it: profile/phone, Google and MetaMask links, channel list, all jobs (including queued/running ones),
 unfinished chunk uploads, and the saved Telegram session on the server. Files on the user's
 own disk are never touched. Afterwards they are signed out; signing in again creates a brand
 new `pending` account that needs owner approval. Pending and suspended users stay signed in
-on Profile, where they can link/unlink Google or delete their account but cannot use the rest
+on Profile, where they can link/unlink Google or MetaMask or delete their account but cannot use the rest
 of the panel until approved. The owner's **Users** delete action removes the same data for a
 user.
 
@@ -270,9 +297,12 @@ The owner **Users** page (`/users`) has **Export users (.json)** and **Import us
 the same operations exist as CLI scripts (`php bin/export-users.php [--output=file]` and
 `php bin/import-users.php <file.json|-> [--mode=upsert|skip]`).
 
-The export JSON contains every Telegram account (profile, phone, **status**, timestamps)
+The export JSON contains every Telegram account (profile, phone, **status**, timestamps),
+the Google link (`google_sub`, `google_email`), the MetaMask wallet (`metamask_address`),
 plus each user's channel list (`ready`/`needs_bot`). It deliberately does **not** contain
 Telegram sessions or job history — identities are matched by `telegram_id` on import.
+On import, a Google account or MetaMask wallet that is already linked to a different local
+user is dropped from the imported entry, so it is never taken over.
 
 Migration flow: export on the old server → set up the new server → import there → users
 sign in with Telegram (phone/code) as usual. Because their imported status is preserved
@@ -502,6 +532,9 @@ The bundled Docker nginx already rewrites these paths to the front controller.
 
 - Panel: <https://tg.example.com/>
 - Login: `https://tg.example.com/login`
+- Channels (owner): `https://tg.example.com/channels` — old `/repost` links redirect here; a channel's modal opens from `/channels/<peer_id>` (old `/channels?channel=<peer_id>` links redirect there)
+- Google sign-in: `/google` (callback `/google/callback`)
+- MetaMask sign-in: `GET /metamask/nonce`, `POST /metamask/callback`
 - Internal API: `https://tg.example.com/api/stats`
 - External API root: `https://tg.example.com/api/v1`
 

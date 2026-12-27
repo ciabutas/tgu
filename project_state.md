@@ -485,9 +485,10 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `bot/Bot.php` | MadelineProto event handler, admin commands, 2-second queue cron, watcher, heartbeat, pruning |
 | `bot/UploadService.php` | Job processing: target resolution, Telegram re-send, source processing, probe/remux/transcode, upload; refreshes `heartbeat_at` during reupload/download progress |
 | `src/Config.php` | `.env` loading, runtime paths, validation helpers, watcher settings |
-| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v8 |
+| `src/Database.php` | SQLite connection, WAL/busy timeout, schema migrations v1–v9 |
 | `src/Queue.php` | Job/upload/target queue, claim transaction, retry/cancel (supports force), delete/deleteMany/count, stats, user-scoped job shape |
-| `src/Users.php` | Telegram users and `user_channels`; pending/active/suspended and ready/needs_bot states; user export/import (`exportAll`/`importAll`) |
+| `src/Users.php` | Telegram users and `user_channels`; pending/active/suspended and ready/needs_bot states; Google and MetaMask link/unlink (`linkGoogle`/`unlinkGoogle`, `linkMetamask`/`unlinkMetamask`); user export/import (`exportAll`/`importAll`) |
+| `src/EthereumSignature.php` | Ethereum address normalization and EIP-191 `personal_sign` verification for MetaMask (`keccak256` + secp256k1 address recovery, pure PHP via the existing phpseclib4 dependency) |
 | `bin/export-users.php` / `bin/import-users.php` | CLI user export/import for server migrations (web equivalents on the owner `/users` page) |
 | `src/TelegramLogin.php` | Per-user phone/code/2FA login, MadelineProto session storage, admin-channel discovery |
 | `src/BotApi.php` | Bot API `getMe`, `getChat`, `getChatMember`; verifies the shared bot is a channel admin |
@@ -495,9 +496,10 @@ it, run `bin/login.php` again. Per-user sessions can be recreated by signing in 
 | `src/SourceResolver.php` | Resolves local, web, URL, yt-dlp, and Telegram sources |
 | `src/MediaProbe.php` | ffprobe metadata, compatibility rules, thumbnail, remux, transcode, MIME detection |
 | `src/Util.php` | JSON/HTML escaping, URL validation, SSRF guard, async download, async process runner |
-| `src/Web/App.php` | Owner/user auth, `/setup`, `/telegram`, `/channels`, `/profile`, `/users`, dashboard, internal web API, `/api/v1`, chunked uploads, restart-worker action |
+| `src/Web/App.php` | Owner/user auth, `/setup`, `/telegram`, `/google` + `/google/callback`, `/metamask/nonce` + `/metamask/callback`, `/channels` (owner Channels page, or user My channels), `/repost` redirect, `/profile`, `/users`, dashboard, internal web API, `/api/v1`, chunked uploads, restart-worker action |
 | `assets/app.js` | Dashboard polling, chunked upload client, URL form, channel picker, cancel/retry, jobs pagination/filter, force-cancel/delete/clear |
-| `assets/repost.js` | Bot-channel post browser, multi-select re-post/re-upload, and cross-channel duplicate scan modal |
+| `assets/repost.js` | Channels page: bot-channel list with deep links (`/channels/<peer_id>`), post browser, multi-select re-post/re-upload, and cross-channel duplicate scan modal |
+| `assets/metamask.js` | Login/profile MetaMask flow: wallet connect, nonce fetch, `personal_sign`, hidden form POST to `/metamask/callback` |
 | `assets/app.css` | Dashboard styling, shared dark/light theme variables, responsive tables, jobs toolbar/pager, grouped duplicate rows |
 | `assets/logs.js` | Owner logs page fetch/refresh/filter/auto-scroll client |
 | `assets/logs.css` | Owner logs page styling (CSP-safe external stylesheet) |
@@ -601,7 +603,10 @@ multiple web requests are safe, but only one daemon should run.
 Schema versions: v1 is the initial schema; v2 adds `jobs.note`; v3 adds the `targets` channel
 picker cache; v4 adds `users`, `user_channels`, and `user_id` on `jobs`/`uploads`; v5 adds
 `users.google_sub`/`users.google_email` (optional Google sign-in link, unique partial index on
-`google_sub`) (`PRAGMA user_version = 5`). If you add columns/tables, add a new migration step
+`google_sub`); v6 adds `download_requests`; v7 adds `repost_browses`; v8 adds
+`repost_browses.mode`/`next_before_id`/`has_more`; v9 adds `users.metamask_address` (optional
+MetaMask wallet link, stored lowercase, unique partial index on `metamask_address`)
+(`PRAGMA user_version = 9`). If you add columns/tables, add a new migration step
 instead of editing the initial schema only.
 
 User statuses: `pending` (new registration, signed in but confined to Profile until approval),
@@ -611,10 +616,14 @@ with `can_post_messages`).
 
 **User export/import (server migration).** `Users::exportAll()`/`importAll()` plus the
 owner **Users** page buttons and `bin/export-users.php`/`bin/import-users.php` move accounts
-to a new server without re-approval: the JSON export holds profile + status + `user_channels`
+to a new server without re-approval: the JSON export holds profile + status + the Google link
+(`google_sub`, `google_email`) + the MetaMask wallet (`metamask_address`) + `user_channels`
 keyed by `telegram_id` (no internal ids, no `session_path`, no sessions, no job history).
 Import matches by `telegram_id`; `upsert` updates existing accounts from the file, `skip`
-leaves them alone, invalid statuses fall back to `pending`. `finishTelegramLogin()` only
+leaves them alone, invalid statuses fall back to `pending`. On import a Google subject or
+MetaMask wallet that is already linked to a different local `telegram_id` is dropped from the
+imported entry (never stolen); the wallet address is normalized and invalid values are
+dropped. `finishTelegramLogin()` only
 inserts `pending` for genuinely new `telegram_id`s and `updateProfile()` never touches
 status, so an imported `active` user signs in (phone/code once, new session) and keeps
 access and channels. `finishTelegramLogin()` keeps a session for non-active accounts and
@@ -632,8 +641,35 @@ session, verified in callback). Unconfigured ⇒ no login button/link UI and `/g
 login page with 503. No refresh tokens are stored; identity comes from the userinfo `sub`/`email`
 right after the code exchange. The owner password login is unaffected.
 
+**MetaMask sign-in.** No env var or server setup is needed; the login page always shows
+**Sign in with MetaMask** (the browser needs the MetaMask extension). A signed-in Telegram
+user (including pending/suspended) links a wallet from Profile with **Link MetaMask**
+(`assets/metamask.js`: `eth_requestAccounts` → `GET /metamask/nonce?mode=link&address=...` →
+`personal_sign` → hidden form POST to `/metamask/callback`). `GET /metamask/nonce` builds the
+message for the requested wallet with the current UTC date and a random 32-hex-char nonce,
+stores it in `$_SESSION['metamask_challenge']` (address, mode, date, nonce, ts; one-time,
+10 minute expiry) and returns `{message}` as JSON; `mode=link` requires a signed-in Telegram
+user (403 otherwise). Message format (rebuilt server-side in the callback):
+`TG Uploader wants you to sign in with your MetaMask wallet:` / address / blank line /
+`Sign in request` / `Date: <UTC ISO8601>` / `Nonce: <32 hex random>`.
+`POST /metamask/callback` requires CSRF, consumes the stored challenge (mode, address, date,
+nonce), checks the posted address matches the challenge and the 10 minute expiry, and verifies
+the signature with `EthereumSignature::verify()` (EIP-191 `personal_sign`; accepts v 0/1 and
+27/28, recovers the signer with phpseclib4 keccak256 + secp256k1, no new composer package).
+Addresses are normalized to lowercase `0x` + 40 hex, so the same wallet in any casing maps to
+one user (`users.metamask_address`, unique partial index). `mode=link` calls
+`Users::linkMetamask()` (a wallet owned by another user is rejected) and stays on Profile with
+a notice; login mode (`findByMetamaskAddress()`) signs in by wallet, touches `last_login_at`,
+and lands active users on `/` and pending/suspended users on `/profile` with the status
+banner (same session model as Google; pending/suspended keep the session but stay confined).
+A wallet not linked to any user, a rejected signature, an expired/unknown challenge or a
+missing extension renders an error (callback failures 403, non-POST 405; `/metamask/nonce`
+returns JSON errors 403 for `mode=link` without a Telegram session and 422 for a bad address;
+`metamask.js` also catches MetaMask code 4001). Profile action `metamask_unlink` calls
+`Users::unlinkMetamask()`.
+
 **Profile + account deletion.** `/profile` (Telegram users only; dashboard nav) shows account
-details, the Google link/unlink panel, and a danger zone. Delete (confirmation checkbox) calls
+details, the Google and MetaMask link/unlink panels, and a danger zone. Delete (confirmation checkbox) calls
 `Users::delete()`, which now purges the user row, `user_channels`, **all** `jobs`/`uploads` for
 the user in one transaction and returns session path + job/upload ids so
 `App::removeUserFiles()` can remove the `.madeline` session dir, chunk-upload dirs and
@@ -641,7 +677,7 @@ the user in one transaction and returns session path + job/upload ids so
 runtime are never touched). The owner **Users** delete uses the same purge. `isAuthed()` still
 requires `active` for the panel, but `validatePrincipal()` keeps pending/suspended Telegram
 sessions alive (ua_hash-checked), `confineLimitedSession()` redirects every route except
-`/profile`, `/google`, `/google/callback` and `/logout` back to Profile, and
+`/profile`, `/google`, `/google/callback`, `/metamask/nonce`, `/metamask/callback` and `/logout` back to Profile, and
 `sessionTelegramUser()` resolves the row regardless of status. A deleted-elsewhere account is
 logged out. After deletion the user is signed out; re-login creates a fresh `pending` row.
 
@@ -724,15 +760,22 @@ Web pages:
 | `POST` | `/logout` | End session (CSRF required) |
 | `GET/POST` | `/setup` | First-run/password/Telegram config, owner only; includes **Restart worker** |
 | `GET/POST` | `/telegram` | Telegram phone → code → optional 2FA sign-in |
-| `GET/POST` | `/channels` | User’s admin channels + refresh; owner is redirected to `/setup` |
-| `GET/POST` | `/profile` | Telegram user’s profile, Google link/unlink, and self-service account deletion (purges user, channels, jobs, uploads, session files); owner goes to dashboard; pending/suspended stay signed in and can only use Profile (with a status banner below the nav) |
+| `GET/POST` | `/channels` | Owner: the **Channels** page (bot channel list, Browse posts modal via `/channels/<peer_id>`, re-post/re-upload, Duplicate files modal; `/api/repost/*` endpoints). Non-owner: **My channels** (user’s admin channels + refresh) |
+| `GET` | `/channels/<peer_id>` | Owner Channels page with that channel’s posts modal open (the `peer_id` path segment is URL-decoded); non-owners are sent to `/channels` |
+| `GET` | `/repost` | Old owner Repost URL: 303 redirect to `/channels` (or `/channels/<peer_id>` when `?channel=...` is present), other query params kept |
+| `GET` | `/google` | Start Google sign-in (`mode=link` links to the signed-in Telegram user); 503 when not configured |
+| `GET` | `/google/callback` | Google OAuth callback (state checked, links or signs in) |
+| `GET` | `/metamask/nonce` | Return a fresh MetaMask sign-in message (JSON) for `address` and `mode=login\|link`; stores a one-time 10 minute challenge in the session |
+| `POST` | `/metamask/callback` | Verify the signed message (CSRF required) and link the wallet (`mode=link`) or sign in by wallet |
+| `GET/POST` | `/profile` | Telegram user’s profile, Google/MetaMask link/unlink, and self-service account deletion (purges user, channels, jobs, uploads, session files); owner goes to dashboard; pending/suspended stay signed in and can only use Profile (with a status banner below the nav) |
 | `GET/POST` | `/users` | Owner user approval/suspend/delete |
 | `GET` | `/logs` | Owner logs page (daemon/worker/bot/web/MadelineProto tails) |
 
 All panel pages (`/`, `/setup`, `/channels`, `/profile`, `/users`) render the same sticky top
 navigation (`App::renderSiteNav()`): brand/logo, the section links for the current role (owner:
-Dashboard/Users/Setup; Telegram user: Dashboard/My channels/Profile; pending/suspended: Profile
-only), the current section highlighted with `aria-current="page"`, and Log out. Pending and
+Dashboard/Channels/Users/Logs/Setup; Telegram user: Dashboard/My channels/Profile;
+pending/suspended: Profile only), the current section highlighted with `aria-current="page"`,
+and Log out. Pending and
 suspended accounts also get a status banner directly below the nav; other routes redirect them
 to Profile. The dashboard also shows the daemon + current-user pills there. Auth pages
 (`/login`, `/telegram`) stay standalone.
@@ -797,7 +840,8 @@ Chunk rules:
 After a job completes, `jobs.file_id` / `file_unique_id` contain the Bot API identifiers. The
 API can return them, but there is currently **no direct `/api/v1` endpoint to queue a
 pre-existing `file_id`**; forwarding media to the bot is the supported re-send path. (The owner
-Repost page `/repost` is the exception: it re-posts a *channel post's* media by `file_id` — the
+Channels page `/channels` (owner) is the exception: it re-posts a *channel post's* media by
+`file_id` — the
 worker snapshots a channel's recent media posts into schema-v7 `repost_browses` over MTProto
 (`ChannelBrowseService`, one browse at a time in the queue tick; bot sessions cannot use
 `messages.getHistory`/`getFullDialogs`, so it pages raw `messages.getDialogs` for the dialog's
@@ -918,6 +962,15 @@ Keep these when rebuilding or refactoring:
 - **Jobs dashboard management.** The jobs list supports paging/filter (`offset/status`), force
   cancel (`POST /api/jobs/<id>/cancel {"force":true}`), single-job delete, and bulk clear
   (`DELETE /api/jobs`). Active-job delete requires force (cancel + delete).
+- **Owner Repost page is now Channels.** The owner page lives at `/channels` (title/nav
+  "Channels"); non-owners keep `/channels` as "My channels". Old `/repost` URLs 303-redirect to
+  `/channels` with the query kept. Each channel row's **Browse posts** is a real link to
+  `/channels/<peer_id>`: plain click opens the modal, modified click opens a new tab,
+  and `repost.js` reads the peer from the path on load and pushes/pops history ("`/channels`"
+  ↔ "`/channels/<peer_id>`") when the modal opens or closes. The server routes
+  `/channels/<peer_id>` to the owner Channels page and 303-redirects the old
+  `/channels?channel=<peer_id>` form to the path form (keeping other query params). Internal names did not change: `/api/repost/*` endpoints, `repost_browses` table,
+  CSS ids and JS names stay as they are.
 - **Owner logs page.** `/logs` (owner-only) tails files from `$config->logDir` via `/api/logs`.
   Because the app CSP is `script-src 'self'; style-src 'self'`, the page uses external
   `assets/logs.js` and `assets/logs.css` (no inline script/style).
@@ -929,6 +982,12 @@ Keep these when rebuilding or refactoring:
   Non-empty `API_ID`/`API_HASH`/`BOT_TOKEN` process env vars (Docker/CasaOS) override the
   saved values and make `telegramConfigured()` true (wizard skipped); empty ones are
   ignored so wizard-saved `.env` values remain effective. See `Config::processEnvSnapshot()`.
+- **MetaMask verification is pure PHP.** `EthereumSignature` verifies EIP-191 `personal_sign`
+  with the existing transitive `phpseclib4` dependency (keccak256 + secp256k1 recovery); no new
+  composer package. The signed message (current UTC date + 32-hex random nonce) is built on
+  the server in `/metamask/nonce`, stored once in the session (10 minute expiry), and rebuilt
+  in `/metamask/callback`; a replayed or old challenge fails. Wallets are stored lowercase and
+  one wallet links to at most one user.
 - **Telegram users are separate from the bot.** `/telegram` performs phone/code/2FA login and
   stores a per-user MadelineProto session in `user-sessions/`; uploads still go through the
   shared bot token/session. This is discovery/login only, not a second uploader.
@@ -977,7 +1036,7 @@ Keep these when rebuilding or refactoring:
   `.stack-table` at ≤620px, so they never show a horizontal scrollbar on mobile. The dashboard
   jobs table itself becomes a card grid at ≤860px (ID, status, target and action on top; file
   below; progress as `PROGRESS [bar] 42%`; result as `RESULT: …`); target names link to the
-  channel posts view (`/channels?channel=<peer_id>`). `renderJobs()` in `app.js` supplies the
+  channel posts view (`/channels/<peer_id>`). `renderJobs()` in `app.js` supplies the
   `job-*` classes/labels — keep them if you change the columns.
 
 ## 12. Troubleshooting matrix
@@ -1092,9 +1151,11 @@ Important: `/home/tgapp/.tgapp/logs/daemon.out` only exists for the temporary
 - [ ] `/api/v1/health` works with the Bearer token.
 - [ ] Web login works at `https://tg.example.com/` (or CasaOS port 8035).
 - [ ] `/setup` saves config; **Restart worker** brings the worker back online.
-- [ ] Telegram `/telegram` login registers a pending user, lands on `/profile` with the approval banner, and can link Google/delete while other routes redirect to Profile; owner approves at `/users`.
+- [ ] Telegram `/telegram` login registers a pending user, lands on `/profile` with the approval banner, and can link Google/MetaMask/delete while other routes redirect to Profile; owner approves at `/users`.
+- [ ] `/profile` **Link MetaMask** stores the lowercase wallet address; **Unlink MetaMask** clears it; a wallet linked to another user is rejected. `/login` **Sign in with MetaMask** asks for a fresh message (date + nonce) on every try, signs in the linked user, and rejects a changed message or wrong wallet.
+- [ ] Owner `/channels` lists bot channels; **Browse posts** links to `/channels/<peer_id>`, opens in a new tab on modified click, and opening that URL reopens the modal; closing the modal returns the URL to `/channels`; `/repost?channel=...` redirects to `/channels/<peer_id>` and `/channels?channel=...` redirects to `/channels/<peer_id>`.
 - [ ] `/users` export downloads JSON; importing it into a fresh install preserves statuses/channels and an imported `active` user can sign in without re-approval (CLI: `bin/export-users.php` / `bin/import-users.php`).
-- [ ] `/profile` shows Google link/unlink (only with Google configured) and Delete account; confirming deletion removes the user, channels, jobs, uploads and session files, and signs out. My channels no longer shows the Google panel.
+- [ ] `/profile` shows Google link/unlink (only with Google configured), MetaMask link/unlink, and Delete account; confirming deletion removes the user, channels, jobs, uploads, wallet link, and session files, and signs out. My channels no longer shows the Google/MetaMask panels.
 - [ ] Setup section 6 uploads a real `cookies.txt` (0600 in runtime dir, `YTDLP_COOKIES` set, worker restarted) and a gated yt-dlp job then succeeds; Remove clears both.
 - [ ] `/channels` refresh marks bot-admin channels `ready`; others `needs_bot`.
 - [ ] Owner dashboard sees all jobs; a Telegram user sees only their own.

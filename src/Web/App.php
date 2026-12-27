@@ -134,14 +134,31 @@ final class App
                 return;
             }
 
-            if ($path === '/channels') {
+            if ($path === '/channels' || str_starts_with($path, '/channels/')) {
+                $channelPeer = str_starts_with($path, '/channels/')
+                    ? trim(rawurldecode(substr($path, strlen('/channels/'))))
+                    : null;
                 if ($this->isOwner()) {
                     $this->requireOwnerPage();
+                    // Old shared links (/channels?channel=<peer>) redirect to
+                    // the canonical path form (/channels/<peer>).
+                    if ($channelPeer === null && isset($_GET['channel']) && is_string($_GET['channel']) && trim($_GET['channel']) !== '') {
+                        $query = $_GET;
+                        unset($query['r'], $query['channel']);
+                        $qs = http_build_query($query);
+                        header('Location: ' . $this->url('/channels/' . rawurlencode(trim($_GET['channel']))) . ($qs !== '' ? '?' . $qs : ''), true, 303);
+                        exit;
+                    }
                     $this->renderRepost();
                     return;
                 }
                 if (!$this->isAuthed()) {
                     header('Location: ' . $this->url('/login'), true, 303);
+                    exit;
+                }
+                if ($channelPeer !== null) {
+                    // The path form belongs to the owner Channels page only.
+                    header('Location: ' . $this->url('/channels'), true, 303);
                     exit;
                 }
                 $this->handleChannels($method);
@@ -170,11 +187,14 @@ final class App
 
             if ($path === '/repost') {
                 // Old URL: the page is now called Channels. Keep shared
-                // links (?channel=...) working.
+                // links working, including the channel as a path segment.
                 $query = $_GET;
                 unset($query['r']);
+                $channelPeer = isset($query['channel']) && is_string($query['channel']) ? trim($query['channel']) : '';
+                unset($query['channel']);
                 $qs = http_build_query($query);
-                header('Location: ' . $this->url('/channels') . ($qs !== '' ? '?' . $qs : ''), true, 303);
+                $target = $channelPeer !== '' ? '/channels/' . rawurlencode($channelPeer) : '/channels';
+                header('Location: ' . $this->url($target) . ($qs !== '' ? '?' . $qs : ''), true, 303);
                 exit;
             }
 

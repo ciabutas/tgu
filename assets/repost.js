@@ -176,10 +176,10 @@
         actions.appendChild(open);
       }
       // A real link so it can be shared, bookmarked or opened in a new
-      // tab (the page reads ?channel=... and opens this channel's modal).
+      // tab (the page reads /channels/<peer> and opens this channel's modal).
       const browse = document.createElement('a');
       browse.className = 'button ghost tiny';
-      browse.href = `${endpoint('/channels')}?channel=${encodeURIComponent(String(channel.peer_id))}`;
+      browse.href = `${endpoint('/channels/')}${encodeURIComponent(String(channel.peer_id))}`;
       browse.textContent = 'Browse posts';
       browse.addEventListener('click', (event) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
@@ -464,11 +464,8 @@
 
   function setUrlChannel(peer) {
     const url = new URL(location.href);
-    if (peer) {
-      url.searchParams.set('channel', String(peer));
-    } else {
-      url.searchParams.delete('channel');
-    }
+    url.pathname = `${base}/channels` + (peer ? `/${encodeURIComponent(String(peer))}` : '');
+    url.searchParams.delete('channel');
     const next = url.pathname + url.search + url.hash;
     const now = location.pathname + location.search + location.hash;
     if (next !== now) {
@@ -478,10 +475,21 @@
 
   function channelFromUrl() {
     let peer = null;
-    try {
-      peer = new URLSearchParams(location.search).get('channel');
-    } catch {
-      return null;
+    const prefix = `${base}/channels/`;
+    if (location.pathname.startsWith(prefix)) {
+      const raw = location.pathname.slice(prefix.length).split('/')[0];
+      try {
+        peer = decodeURIComponent(raw);
+      } catch {
+        peer = raw;
+      }
+    }
+    if (!peer) {
+      try {
+        peer = new URLSearchParams(location.search).get('channel');
+      } catch {
+        return null;
+      }
     }
     if (!peer) return null;
     return channels.find((c) => String(c.peer_id) === String(peer)) || null;

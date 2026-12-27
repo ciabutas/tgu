@@ -248,7 +248,7 @@
           const peerId = target ? String(target.peer_id) : (/^-?\d+$/.test(item) ? item : null);
           if (peerId) {
             const link = document.createElement('a');
-            link.href = endpoint('/channels') + '?channel=' + encodeURIComponent(peerId);
+            link.href = endpoint('/channels/') + encodeURIComponent(peerId);
             link.textContent = name || peerId;
             link.title = 'Open channel posts';
             targetTd.appendChild(link);
