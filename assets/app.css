@@ -633,6 +633,8 @@ td small { display: block; }
 .login-card h1 { margin-bottom: 0.2rem; }
 .login-card p { margin: 0 0 0.9rem; }
 .login-card form { margin-top: 1rem; }
+.signin-btn { align-items: center; display: inline-flex; gap: 0.4rem; }
+.signin-icon { flex: 0 0 auto; height: 16px; width: 16px; }
 
 @media (max-width: 620px) {
   .topbar { align-items: flex-start; flex-direction: column; }

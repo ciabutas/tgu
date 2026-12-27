@@ -35,7 +35,7 @@ final class Database
     private function migrate(): void
     {
         $version = (int) $this->pdo->query('PRAGMA user_version')->fetchColumn();
-        if ($version >= 8) {
+        if ($version >= 9) {
             return;
         }
 
@@ -281,6 +281,20 @@ SQL);
             }
         }
 
-        $this->pdo->exec('PRAGMA user_version = 8');
+        if ($version < 9) {
+            // Optional MetaMask sign-in identity (linked per Telegram user).
+            // The address is stored lowercase; the unique partial index
+            // keeps one wallet linked to at most one user.
+            $columns = [];
+            foreach ($this->pdo->query('PRAGMA table_info(users)')->fetchAll() as $column) {
+                $columns[] = (string) ($column['name'] ?? '');
+            }
+            if (!in_array('metamask_address', $columns, true)) {
+                $this->pdo->exec('ALTER TABLE users ADD COLUMN metamask_address TEXT');
+            }
+            $this->pdo->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_metamask_address ON users(metamask_address) WHERE metamask_address IS NOT NULL');
+        }
+
+        $this->pdo->exec('PRAGMA user_version = 9');
     }
 }

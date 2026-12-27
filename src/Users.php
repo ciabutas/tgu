@@ -81,6 +81,44 @@ final class Users
         $stmt->execute([time(), $id]);
     }
 
+    /** @return array<string,mixed>|null */
+    public function findByMetamaskAddress(string $address): ?array
+    {
+        $address = EthereumSignature::normalizeAddress($address);
+        if ($address === null) {
+            return null;
+        }
+        $stmt = $this->pdo->prepare('SELECT * FROM users WHERE metamask_address = ?');
+        $stmt->execute([$address]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Link a MetaMask wallet address to a user.
+     *
+     * @throws \DomainException when the wallet is already linked to another user.
+     */
+    public function linkMetamask(int $id, string $address): void
+    {
+        $address = EthereumSignature::normalizeAddress($address);
+        if ($address === null) {
+            throw new \InvalidArgumentException('Invalid MetaMask address');
+        }
+        $owner = $this->findByMetamaskAddress($address);
+        if ($owner !== null && (int) $owner['id'] !== $id) {
+            throw new \DomainException('This MetaMask wallet is already linked to another user.');
+        }
+        $stmt = $this->pdo->prepare('UPDATE users SET metamask_address = ?, updated_at = ? WHERE id = ?');
+        $stmt->execute([$address, time(), $id]);
+    }
+
+    public function unlinkMetamask(int $id): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE users SET metamask_address = NULL, updated_at = ? WHERE id = ?');
+        $stmt->execute([time(), $id]);
+    }
+
     /**
      * @param array<string,mixed> $self Telegram user object from MadelineProto.
      */
@@ -321,6 +359,7 @@ final class Users
                 'last_login_at' => isset($row['last_login_at']) && (int) $row['last_login_at'] > 0 ? (int) $row['last_login_at'] : null,
                 'google_sub' => isset($row['google_sub']) && (string) $row['google_sub'] !== '' ? (string) $row['google_sub'] : null,
                 'google_email' => isset($row['google_email']) && (string) $row['google_email'] !== '' ? (string) $row['google_email'] : null,
+                'metamask_address' => isset($row['metamask_address']) && (string) $row['metamask_address'] !== '' ? (string) $row['metamask_address'] : null,
                 'channels' => $channels,
             ];
         }
@@ -402,13 +441,22 @@ final class Users
                     $googleEmail = null;
                 }
             }
+            // MetaMask link also rides along; a wallet owned by a different
+            // local user is dropped, not stolen.
+            $metamaskAddress = EthereumSignature::normalizeAddress((string) ($entry['metamask_address'] ?? ''));
+            if ($metamaskAddress !== null) {
+                $walletOwner = $this->findByMetamaskAddress($metamaskAddress);
+                if ($walletOwner !== null && (int) $walletOwner['telegram_id'] !== $telegramId) {
+                    $metamaskAddress = null;
+                }
+            }
 
             if ($existing === null) {
                 $stmt = $this->pdo->prepare(
-                    'INSERT INTO users (telegram_id, phone, first_name, last_name, username, status, is_admin, session_path, created_at, updated_at, last_login_at, google_sub, google_email)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, \'\', ?, ?, ?, ?, ?)'
+                    'INSERT INTO users (telegram_id, phone, first_name, last_name, username, status, is_admin, session_path, created_at, updated_at, last_login_at, google_sub, google_email, metamask_address)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, \'\', ?, ?, ?, ?, ?, ?)'
                 );
-                $stmt->execute([$telegramId, $phone, $firstName, $lastName, $username, $status, $isAdmin, $createdAt, $now, $lastLoginAt, $googleSub, $googleEmail]);
+                $stmt->execute([$telegramId, $phone, $firstName, $lastName, $username, $status, $isAdmin, $createdAt, $now, $lastLoginAt, $googleSub, $googleEmail, $metamaskAddress]);
                 $localId = (int) $this->pdo->lastInsertId();
                 $result['created']++;
             } else {
@@ -417,9 +465,9 @@ final class Users
                 // still be valid after a same-server re-import, and after
                 // a migration the next Telegram login replaces it.
                 $stmt = $this->pdo->prepare(
-                    'UPDATE users SET phone = ?, first_name = ?, last_name = ?, username = ?, status = ?, is_admin = ?, updated_at = ?, last_login_at = ?, google_sub = ?, google_email = ? WHERE telegram_id = ?'
+                    'UPDATE users SET phone = ?, first_name = ?, last_name = ?, username = ?, status = ?, is_admin = ?, updated_at = ?, last_login_at = ?, google_sub = ?, google_email = ?, metamask_address = ? WHERE telegram_id = ?'
                 );
-                $stmt->execute([$phone, $firstName, $lastName, $username, $status, $isAdmin, $now, $lastLoginAt, $googleSub, $googleEmail, $telegramId]);
+                $stmt->execute([$phone, $firstName, $lastName, $username, $status, $isAdmin, $now, $lastLoginAt, $googleSub, $googleEmail, $metamaskAddress, $telegramId]);
                 $result['updated']++;
             }
 

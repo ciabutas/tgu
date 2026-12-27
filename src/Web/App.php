@@ -8,6 +8,7 @@ use TgApp\Bot\DownloadService;
 use TgApp\BotApi;
 use TgApp\Config;
 use TgApp\Database;
+use TgApp\EthereumSignature;
 use TgApp\MediaProbe;
 use TgApp\Queue;
 use TgApp\TargetRegistry;
@@ -107,6 +108,16 @@ final class App
 
             if ($path === '/google/callback') {
                 $this->handleGoogleCallback();
+                return;
+            }
+
+            if ($path === '/metamask/nonce') {
+                $this->metamaskNonce();
+                return;
+            }
+
+            if ($path === '/metamask/callback') {
+                $this->handleMetamaskCallback();
                 return;
             }
 
@@ -1860,7 +1871,7 @@ HTML;
         if ($this->sessionTelegramUser() === null) {
             return;
         }
-        if (in_array($path, ['/profile', '/logout', '/google', '/google/callback'], true)) {
+        if (in_array($path, ['/profile', '/logout', '/google', '/google/callback', '/metamask/nonce', '/metamask/callback'], true)) {
             return;
         }
         header('Location: ' . $this->url('/profile'), true, 303);
@@ -2966,6 +2977,108 @@ HTML;
         exit;
     }
 
+    /**
+     * Return a fresh sign-in message (current date + random string) for the
+     * wallet to sign. The challenge is kept in the session so the callback
+     * can rebuild the exact same message and check it once.
+     */
+    private function metamaskNonce(): void
+    {
+        $mode = (string) ($_GET['mode'] ?? 'login') === 'link' ? 'link' : 'login';
+        if ($mode === 'link' && $this->sessionTelegramUser() === null) {
+            Util::json(['error' => 'Sign in with Telegram first, then link MetaMask from your Profile page.'], 403);
+        }
+        $address = EthereumSignature::normalizeAddress((string) ($_GET['address'] ?? ''));
+        if ($address === null) {
+            Util::json(['error' => 'MetaMask did not return a valid wallet address.'], 422);
+        }
+        $date = gmdate('Y-m-d\\TH:i:s\\Z');
+        $nonce = bin2hex(random_bytes(16));
+        $message = self::metamaskMessage($address, $date, $nonce);
+        $_SESSION['metamask_challenge'] = [
+            'address' => $address,
+            'mode' => $mode,
+            'date' => $date,
+            'nonce' => $nonce,
+            'ts' => time(),
+        ];
+        Util::json(['message' => $message]);
+    }
+
+    private static function metamaskMessage(string $address, string $date, string $nonce): string
+    {
+        return "TG Uploader wants you to sign in with your MetaMask wallet:\n"
+            . $address . "\n\n"
+            . 'Sign in request' . "\n"
+            . 'Date: ' . $date . "\n"
+            . 'Nonce: ' . $nonce;
+    }
+
+    /**
+     * Verify the signed message and either link the wallet to the signed-in
+     * Telegram user (mode=link) or start a session for the linked user.
+     */
+    private function handleMetamaskCallback(): void
+    {
+        if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
+            $this->renderLogin('Invalid MetaMask request. Open the login page and try again.', 405);
+        }
+        $this->requireCsrf();
+        $stored = $_SESSION['metamask_challenge'] ?? null;
+        unset($_SESSION['metamask_challenge']);
+        $mode = is_array($stored) && ($stored['mode'] ?? '') === 'link' ? 'link' : 'login';
+
+        $fail = function (string $message, int $status = 403) use ($mode): void {
+            if ($mode === 'link') {
+                $user = $this->sessionTelegramUser();
+                if ($user !== null) {
+                    $this->renderProfile($user, $message);
+                }
+            }
+            $this->renderLogin($message, $status);
+        };
+
+        if (!is_array($stored) || time() - (int) ($stored['ts'] ?? 0) > 600) {
+            $fail('Invalid or expired MetaMask sign-in attempt. Please try again.');
+        }
+        $expectedAddress = EthereumSignature::normalizeAddress((string) ($stored['address'] ?? ''));
+        $address = EthereumSignature::normalizeAddress((string) ($_POST['address'] ?? ''));
+        $signature = (string) ($_POST['signature'] ?? '');
+        $date = (string) ($stored['date'] ?? '');
+        $nonce = (string) ($stored['nonce'] ?? '');
+        if ($expectedAddress === null || $address === null || $date === '' || $nonce === '' || !hash_equals($expectedAddress, $address)) {
+            $fail('Invalid MetaMask sign-in attempt. Please try again.');
+        }
+        $message = self::metamaskMessage($expectedAddress, $date, $nonce);
+        if (!EthereumSignature::verify($message, $signature, $expectedAddress)) {
+            $fail('MetaMask signature could not be verified. Please try again.');
+        }
+
+        if ($mode === 'link') {
+            $user = $this->sessionTelegramUser();
+            if ($user === null) {
+                $this->renderLogin('Sign in with Telegram first, then link MetaMask from your Profile page.', 403);
+            }
+            try {
+                $this->users->linkMetamask((int) $user['id'], $expectedAddress);
+            } catch (\Throwable $e) {
+                $this->renderProfile($user, $e->getMessage());
+            }
+            $fresh = $this->users->get((int) $user['id']) ?? $user;
+            $this->renderProfile($fresh, null, 'MetaMask wallet linked (' . $expectedAddress . '). You can now sign in with MetaMask.');
+        }
+
+        $user = $this->users->findByMetamaskAddress($expectedAddress);
+        if ($user === null) {
+            $this->renderLogin('This MetaMask wallet is not linked to any user. Sign in with Telegram and link it first from your Profile page.', 403);
+        }
+        $this->users->touchLogin((int) $user['id']);
+        $this->startTelegramSession($user);
+        $destination = (string) $user['status'] === Users::STATUS_ACTIVE ? '/' : '/profile';
+        header('Location: ' . $this->url($destination), true, 303);
+        exit;
+    }
+
     private function googleFail(string $mode, string $message, int $status = 403): never
     {
         if ($mode === 'link') {
@@ -3286,6 +3399,10 @@ HTML;
                 $this->users->unlinkGoogle((int) $user['id']);
                 $notice = 'Google account unlinked. You can link a Google account again any time below.';
                 $user = $this->users->get((int) $user['id']) ?? $user;
+            } elseif ($action === 'metamask_unlink') {
+                $this->users->unlinkMetamask((int) $user['id']);
+                $notice = 'MetaMask wallet unlinked. You can link a MetaMask wallet again any time below.';
+                $user = $this->users->get((int) $user['id']) ?? $user;
             } elseif ($action === 'delete_account') {
                 if ((string) ($_POST['confirm_delete'] ?? '') !== '1') {
                     $error = 'Tick the confirmation box to delete your account.';
@@ -3410,6 +3527,33 @@ HTML;
             }
         }
 
+        // Optional MetaMask linking. MetaMask needs no server configuration;
+        // the button works whenever the browser has the MetaMask extension.
+        $metamaskHtml = '';
+        $metamaskNonceUrl = htmlspecialchars($this->url('/metamask/nonce'), ENT_QUOTES);
+        $metamaskCallbackUrl = htmlspecialchars($this->url('/metamask/callback'), ENT_QUOTES);
+        $linkedWallet = EthereumSignature::normalizeAddress((string) ($user['metamask_address'] ?? ''));
+        if ($linkedWallet !== null) {
+            $metamaskHtml = <<<HTML
+  <section class="panel">
+    <h2>MetaMask</h2>
+    <p class="muted">Linked to <strong><code>{$linkedWallet}</code></strong>. You can sign in with MetaMask instead of Telegram phone login. Each sign-in asks you to sign a message with the current date and a random string. Your user status and channels are unchanged.</p>
+    <form method="post" action="{$url}" class="actions-form">
+      <input type="hidden" name="_csrf" value="{$csrf}">
+      <button type="submit" name="action" value="metamask_unlink" class="ghost">Unlink MetaMask</button>
+    </form>
+  </section>
+HTML;
+        } else {
+            $metamaskHtml = <<<HTML
+  <section class="panel">
+    <h2>MetaMask</h2>
+    <p class="muted">Not linked. Linking a MetaMask wallet lets you sign in with MetaMask next time; your status and channels stay the same. You will be asked to sign a message with the current date and a random string.</p>
+    <p><button type="button" class="ghost" data-metamask-button data-mode="link" data-nonce-url="{$metamaskNonceUrl}" data-callback-url="{$metamaskCallbackUrl}" data-csrf="{$csrf}">Link MetaMask</button> <span class="muted" data-metamask-error></span></p>
+  </section>
+HTML;
+        }
+
         $errorHtml = $error ? '<p class="error">' . Util::e($error) . '</p>' : '';
         $noticeHtml = $notice ? '<p class="notice">' . Util::e($notice) . '</p>' : '';
         header('Content-Type: text/html; charset=utf-8');
@@ -3421,6 +3565,7 @@ HTML;
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Profile</title>
 <script src="{$base}/assets/theme.js"></script>
+<script src="{$base}/assets/metamask.js" defer></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
@@ -3450,9 +3595,10 @@ HTML;
     </div>
   </section>
   {$googleHtml}
+  {$metamaskHtml}
   <section class="panel danger-zone">
     <h2>Delete account</h2>
-    <p class="muted">Permanently deletes your account and all data tied to it: your profile and phone number, linked Google account, channel list, job history (including queued and running jobs) and unfinished uploads, plus your saved Telegram session on this server. Files you uploaded from your own computer or folders are not touched — those live outside the panel. This cannot be undone: signing in again afterwards starts over as a new pending user who needs approval.</p>
+    <p class="muted">Permanently deletes your account and all data tied to it: your profile and phone number, linked Google and MetaMask accounts, channel list, job history (including queued and running jobs) and unfinished uploads, plus your saved Telegram session on this server. Files you uploaded from your own computer or folders are not touched — those live outside the panel. This cannot be undone: signing in again afterwards starts over as a new pending user who needs approval.</p>
     <form method="post" action="{$url}">
       <input type="hidden" name="_csrf" value="{$csrf}">
       <label class="checkbox-row">
@@ -3908,9 +4054,34 @@ HTML;
         // Google sign-in is optional: the button only appears when both
         // GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured.
         $googleLoginUrl = htmlspecialchars($this->url('/google'), ENT_QUOTES);
+        $googleIcon = '<svg class="signin-icon" viewBox="0 0 48 48" aria-hidden="true" focusable="false">'
+            . '<path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>'
+            . '<path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>'
+            . '<path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>'
+            . '<path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>'
+            . '</svg> ';
         $googleLink = $this->config->googleConfigured()
-            ? '<p class="muted mt-14"><a class="button ghost" href="' . $googleLoginUrl . '">Sign in with Google</a></p>'
+            ? '<p class="muted mt-14"><a class="button ghost signin-btn" href="' . $googleLoginUrl . '">' . $googleIcon . 'Sign in with Google</a></p>'
             : '';
+        // MetaMask sign-in needs no server configuration; the button works
+        // when the browser has the MetaMask extension.
+        $metamaskNonceUrl = htmlspecialchars($this->url('/metamask/nonce'), ENT_QUOTES);
+        $metamaskCallbackUrl = htmlspecialchars($this->url('/metamask/callback'), ENT_QUOTES);
+        $metamaskIcon = '<svg class="signin-icon" viewBox="0 0 318.6 318.6" aria-hidden="true" focusable="false">'
+            . '<path fill="#e2761b" stroke="#e2761b" stroke-linecap="round" stroke-linejoin="round" d="m274.1 35.5-99.5 73.9L193 65.8z"/>'
+            . '<path fill="#e4761b" stroke="#e4761b" stroke-linecap="round" stroke-linejoin="round" d="m44.4 35.5 98.7 74.6-17.5-44.3zm193.9 171.3-26.5 40.6 56.7 15.6 16.3-55.3zm-204.4.9L50.1 263l56.7-15.6-26.5-40.6z"/>'
+            . '<path fill="#e4761b" stroke="#e4761b" stroke-linecap="round" stroke-linejoin="round" d="m103.6 138.2-15.8 23.9 56.3 2.5-2-60.5zm111.3 0-39-34.8-1.3 61.2 56.2-2.5zM106.8 247.4l33.8-16.5-29.2-22.8zm71.1-16.5 33.9 16.5-4.7-39.3z"/>'
+            . '<path fill="#d7c1b3" stroke="#d7c1b3" stroke-linecap="round" stroke-linejoin="round" d="m211.8 247.4-33.9-16.5 2.7 22.1-.3 9.3zm-105 0 31.5 14.9-.2-9.3 2.5-22.1z"/>'
+            . '<path fill="#233447" stroke="#233447" stroke-linecap="round" stroke-linejoin="round" d="m138.8 193.5-28.2-8.3 19.9-9.1zm40.9 0 8.3-17.4 20 9.1z"/>'
+            . '<path fill="#cd6116" stroke="#cd6116" stroke-linecap="round" stroke-linejoin="round" d="m106.8 247.4 4.8-40.6-31.3.9zM207 206.8l4.8 40.6 26.5-39.7zm23.8-44.7-56.2 2.5 5.2 28.9 8.3-17.4 20 9.1zm-120.2 23.1 20-9.1 8.2 17.4 5.3-28.9-56.3-2.5z"/>'
+            . '<path fill="#e4751f" stroke="#e4751f" stroke-linecap="round" stroke-linejoin="round" d="m87.8 162.1 23.6 46-.8-22.9zm120.3 23.1-1 22.9 23.7-46zm-64-20.6-5.3 28.9 6.6 34.1 1.5-44.9zm30.5 0-2.7 18 1.2 45 6.7-34.1z"/>'
+            . '<path fill="#f6851b" stroke="#f6851b" stroke-linecap="round" stroke-linejoin="round" d="m179.8 193.5-6.7 34.1 4.8 3.3 29.2-22.8 1-22.9zm-69.2-8.3.8 22.9 29.2 22.8 4.8-3.3-6.6-34.1z"/>'
+            . '<path fill="#c0ad9e" stroke="#c0ad9e" stroke-linecap="round" stroke-linejoin="round" d="m180.3 262.3.3-9.3-2.5-2.2h-37.7l-2.3 2.2.2 9.3-31.5-14.9 11 9 22.3 15.5h38.3l22.4-15.5 11-9z"/>'
+            . '<path fill="#161616" stroke="#161616" stroke-linecap="round" stroke-linejoin="round" d="m177.9 230.9-4.8-3.3h-27.7l-4.8 3.3-2.5 22.1 2.3-2.2h37.7l2.5 2.2z"/>'
+            . '<path fill="#763d16" stroke="#763d16" stroke-linecap="round" stroke-linejoin="round" d="m278.3 114.2 8.5-40.8-12.7-37.9-96.2 71.4 37 31.3 52.3 15.3 11.6-13.5-5-3.6 8-7.3-6.2-4.8 8-6.1zM31.8 73.4l8.5 40.8-5.4 4 8 6.1-6.1 4.8 8 7.3-5 3.6 11.5 13.5 52.3-15.3 37-31.3-96.2-71.4z"/>'
+            . '<path fill="#f6851b" stroke="#f6851b" stroke-linecap="round" stroke-linejoin="round" d="m267.2 153.5-52.3-15.3 15.9 23.9-23.7 46 31.2-.4h46.5zm-163.6-15.3-52.3 15.3-17.4 54.2h46.4l31.1.4-23.6-46zm71 26.4 3.3-57.7 15.2-41.1h-67.5l15 41.1 3.5 57.7 1.2 18.2.1 44.8h27.7l.2-44.8z"/>'
+            . '</svg> ';
+        $metamaskLink = '<p class="muted mt-14"><button type="button" class="ghost signin-btn" data-metamask-button data-mode="login" data-nonce-url="' . $metamaskNonceUrl . '" data-callback-url="' . $metamaskCallbackUrl . '" data-csrf="' . $csrf . '">' . $metamaskIcon . 'Sign in with MetaMask</button> <span class="muted" data-metamask-error></span></p>';
         header('Content-Type: text/html; charset=utf-8');
         echo <<<HTML
 <!doctype html>
@@ -3920,6 +4091,7 @@ HTML;
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TG Uploader · Login</title>
 <script src="{$base}/assets/theme.js"></script>
+<script src="{$base}/assets/metamask.js" defer></script>
 <link rel="stylesheet" href="{$base}/assets/app.css">
 <link rel="icon" href="{$base}/assets/favicon.svg" type="image/svg+xml">
 </head>
@@ -3938,6 +4110,7 @@ HTML;
   </form>
   {$tgLink}
   {$googleLink}
+  {$metamaskLink}
 </main>
 </body>
 </html>
