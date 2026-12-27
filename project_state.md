@@ -761,7 +761,7 @@ Web pages:
 | `GET/POST` | `/setup` | First-run/password/Telegram config, owner only; includes **Restart worker** |
 | `GET/POST` | `/telegram` | Telegram phone → code → optional 2FA sign-in |
 | `GET/POST` | `/channels` | Owner: the **Channels** page (bot channel list, Browse posts modal via `/channels/<peer_id>`, re-post/re-upload, Duplicate files modal; `/api/repost/*` endpoints). Non-owner: **My channels** (user’s admin channels + refresh) |
-| `GET` | `/channels/<peer_id>` | Owner Channels page with that channel’s posts modal open (the `peer_id` path segment is URL-decoded); non-owners are sent to `/channels` |
+| `GET` | `/channels/<peer_id>` | Owner Channels page with that channel’s posts modal open (`repost.js` reads the peer from the path); non-owners are sent to `/channels` |
 | `GET` | `/repost` | Old owner Repost URL: 303 redirect to `/channels` (or `/channels/<peer_id>` when `?channel=...` is present), other query params kept |
 | `GET` | `/google` | Start Google sign-in (`mode=link` links to the signed-in Telegram user); 503 when not configured |
 | `GET` | `/google/callback` | Google OAuth callback (state checked, links or signs in) |
@@ -963,13 +963,13 @@ Keep these when rebuilding or refactoring:
   cancel (`POST /api/jobs/<id>/cancel {"force":true}`), single-job delete, and bulk clear
   (`DELETE /api/jobs`). Active-job delete requires force (cancel + delete).
 - **Owner Repost page is now Channels.** The owner page lives at `/channels` (title/nav
-  "Channels"); non-owners keep `/channels` as "My channels". Old `/repost` URLs 303-redirect to
-  `/channels` with the query kept. Each channel row's **Browse posts** is a real link to
+  "Channels"); non-owners keep `/channels` as "My channels". Each channel row's **Browse posts** is a real link to
   `/channels/<peer_id>`: plain click opens the modal, modified click opens a new tab,
   and `repost.js` reads the peer from the path on load and pushes/pops history ("`/channels`"
   ↔ "`/channels/<peer_id>`") when the modal opens or closes. The server routes
-  `/channels/<peer_id>` to the owner Channels page and 303-redirects the old
-  `/channels?channel=<peer_id>` form to the path form (keeping other query params). Internal names did not change: `/api/repost/*` endpoints, `repost_browses` table,
+  `/channels/<peer_id>` to the owner Channels page. `App::redirectToChannels()` 303-redirects
+  both old forms (`/repost?channel=<peer_id>`, `/channels?channel=<peer_id>`) to the path
+  form and keeps other query params; `repost.js` has no query-string fallback. Internal names did not change: `/api/repost/*` endpoints, `repost_browses` table,
   CSS ids and JS names stay as they are.
 - **Owner logs page.** `/logs` (owner-only) tails files from `$config->logDir` via `/api/logs`.
   Because the app CSP is `script-src 'self'; style-src 'self'`, the page uses external

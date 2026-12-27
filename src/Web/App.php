@@ -135,19 +135,13 @@ final class App
             }
 
             if ($path === '/channels' || str_starts_with($path, '/channels/')) {
-                $channelPeer = str_starts_with($path, '/channels/')
-                    ? trim(rawurldecode(substr($path, strlen('/channels/'))))
-                    : null;
+                $hasChannelPath = $path !== '/channels';
                 if ($this->isOwner()) {
                     $this->requireOwnerPage();
                     // Old shared links (/channels?channel=<peer>) redirect to
                     // the canonical path form (/channels/<peer>).
-                    if ($channelPeer === null && isset($_GET['channel']) && is_string($_GET['channel']) && trim($_GET['channel']) !== '') {
-                        $query = $_GET;
-                        unset($query['r'], $query['channel']);
-                        $qs = http_build_query($query);
-                        header('Location: ' . $this->url('/channels/' . rawurlencode(trim($_GET['channel']))) . ($qs !== '' ? '?' . $qs : ''), true, 303);
-                        exit;
+                    if (!$hasChannelPath && isset($_GET['channel']) && is_string($_GET['channel']) && trim($_GET['channel']) !== '') {
+                        $this->redirectToChannels($_GET['channel']);
                     }
                     $this->renderRepost();
                     return;
@@ -156,7 +150,7 @@ final class App
                     header('Location: ' . $this->url('/login'), true, 303);
                     exit;
                 }
-                if ($channelPeer !== null) {
+                if ($hasChannelPath) {
                     // The path form belongs to the owner Channels page only.
                     header('Location: ' . $this->url('/channels'), true, 303);
                     exit;
@@ -188,14 +182,7 @@ final class App
             if ($path === '/repost') {
                 // Old URL: the page is now called Channels. Keep shared
                 // links working, including the channel as a path segment.
-                $query = $_GET;
-                unset($query['r']);
-                $channelPeer = isset($query['channel']) && is_string($query['channel']) ? trim($query['channel']) : '';
-                unset($query['channel']);
-                $qs = http_build_query($query);
-                $target = $channelPeer !== '' ? '/channels/' . rawurlencode($channelPeer) : '/channels';
-                header('Location: ' . $this->url($target) . ($qs !== '' ? '?' . $qs : ''), true, 303);
-                exit;
+                $this->redirectToChannels(isset($_GET['channel']) && is_string($_GET['channel']) ? $_GET['channel'] : null);
             }
 
             if ($path === '/login') {
@@ -1971,6 +1958,22 @@ HTML;
             $this->renderLogin('Session expired. Please try again.', 419);
             exit;
         }
+    }
+
+    /**
+     * Send old channel links (/repost?channel=X, /channels?channel=X) to the
+     * canonical Channels URL (/channels or /channels/X); other query params
+     * are kept and `channel` is removed.
+     */
+    private function redirectToChannels(?string $channel): never
+    {
+        $query = $_GET;
+        unset($query['r'], $query['channel']);
+        $qs = http_build_query($query);
+        $channel = $channel !== null ? trim($channel) : '';
+        $target = '/channels' . ($channel !== '' ? '/' . rawurlencode($channel) : '');
+        header('Location: ' . $this->url($target) . ($qs !== '' ? '?' . $qs : ''), true, 303);
+        exit;
     }
 
     private function url(string $route): string

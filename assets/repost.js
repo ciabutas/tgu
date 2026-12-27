@@ -465,7 +465,6 @@
   function setUrlChannel(peer) {
     const url = new URL(location.href);
     url.pathname = `${base}/channels` + (peer ? `/${encodeURIComponent(String(peer))}` : '');
-    url.searchParams.delete('channel');
     const next = url.pathname + url.search + url.hash;
     const now = location.pathname + location.search + location.hash;
     if (next !== now) {
@@ -474,22 +473,14 @@
   }
 
   function channelFromUrl() {
-    let peer = null;
     const prefix = `${base}/channels/`;
-    if (location.pathname.startsWith(prefix)) {
-      const raw = location.pathname.slice(prefix.length).split('/')[0];
-      try {
-        peer = decodeURIComponent(raw);
-      } catch {
-        peer = raw;
-      }
-    }
-    if (!peer) {
-      try {
-        peer = new URLSearchParams(location.search).get('channel');
-      } catch {
-        return null;
-      }
+    if (!location.pathname.startsWith(prefix)) return null;
+    const raw = location.pathname.slice(prefix.length).split('/')[0];
+    let peer = raw;
+    try {
+      peer = decodeURIComponent(raw);
+    } catch {
+      // Keep the raw segment when it is not valid percent-encoding.
     }
     if (!peer) return null;
     return channels.find((c) => String(c.peer_id) === String(peer)) || null;
